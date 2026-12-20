@@ -1,0 +1,26 @@
+{
+  "skills": {
+    "emails": {
+      "commit": "90606af73c0848bc7d86e011a2e305c83961e0b3",
+      "computedHash": "7b86787d2e388c4b8c0c7ca3909d70eb0f4297cf7803df67b1f3b932ee98f916",
+      "skillPath": "skills/emails/SKILL.md",
+      "source": "coreyhaines31/marketingskills",
+      "sourceType": "github"
+    },
+    "humanizer-zh": {
+      "commit": "f4518a8eab97b8bfebc66a89d34320a89bef6930",
+      "computedHash": "19fe06f48c6c540268b33c3f88b26439506fa4186d1c0b27fda57acb3876dd66",
+      "skillPath": "SKILL.md",
+      "source": "op7418/Humanizer-zh",
+      "sourceType": "github"
+    },
+    "recipe-draft-email-from-doc": {
+      "commit": "a03c82b813732736e64d62910fd98f48b01a40c7",
+      "computedHash": "afbcedb877b59944ee7306841189d656b3b7a4d58bd83f8c989b48399b6c35b7",
+      "skillPath": "skills/recipe-draft-email-from-doc/SKILL.md",
+      "source": "googleworkspace/cli",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

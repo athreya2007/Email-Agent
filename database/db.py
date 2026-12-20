@@ -194,20 +194,22 @@ def update_draft(
     draft_id: int,
     subject: str | None = None,
     body: str | None = None,
+    to_email: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any] | None:
-    """Update subject/body of an existing pending draft before sending."""
+    """Update to_email/subject/body of an existing pending draft before sending."""
     init_db(db_path)
     now_str = now_ist_iso()
     with get_connection(db_path) as conn:
         current = conn.execute("SELECT * FROM drafts WHERE id = ? LIMIT 1", (draft_id,)).fetchone()
         if not current:
             return None
+        new_to = to_email.strip() if to_email is not None else current["to_email"]
         new_subject = subject.strip() if subject is not None else current["subject"]
         new_body = body if body is not None else current["body"]
         conn.execute(
-            "UPDATE drafts SET subject = ?, body = ?, updated_at = ? WHERE id = ?",
-            (new_subject, new_body, now_str, draft_id),
+            "UPDATE drafts SET to_email = ?, subject = ?, body = ?, updated_at = ? WHERE id = ?",
+            (new_to, new_subject, new_body, now_str, draft_id),
         )
         row = conn.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone()
     return dict(row) if row else None

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import email
 import imaplib
 import io
 import json
+import mimetypes
 import os
 import smtplib
 import sys
@@ -34,6 +36,7 @@ from database import (  # noqa: E402
     save_email,
     update_draft_status,
 )
+from rag import search_skills_rag  # noqa: E402
 
 
 def load_env_config() -> dict[str, str]:
@@ -200,6 +203,7 @@ def send_email_via_smtp(
     cc: str | None = None,
     bcc: str | None = None,
     html_body: str | None = None,
+    attachments: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Send an email via SMTP SSL (called only after explicit user send/approval)."""
     cfg = load_env_config()
@@ -245,6 +249,20 @@ def send_email_via_smtp(
     else:
         msg.set_content(plain_text)
 
+    if attachments:
+        for att in attachments:
+            filename = (att.get("filename") or "attachment").strip()
+            raw_b64 = att.get("data_b64") or ""
+            if not raw_b64:
+                continue
+            raw_bytes = base64.b64decode(raw_b64)
+            ctype = att.get("content_type") or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            if "/" in ctype:
+                maintype, subtype = ctype.split("/", 1)
+            else:
+                maintype, subtype = "application", "octet-stream"
+            msg.add_attachment(raw_bytes, maintype=maintype, subtype=subtype, filename=filename)
+
     all_recipients = to_list + cc_list + bcc_list
     with smtplib.SMTP_SSL(cfg["smtp_host"], int(cfg["smtp_port"]), timeout=30) as smtp:
         smtp.login(addr, pwd)
@@ -280,6 +298,33 @@ def discard_draft(draft_id: int) -> dict[str, Any]:
     updated = update_draft_status(draft_id, "DISCARDED")
     log_action("DISCARD_DRAFT", f"Discarded draft #{draft_id}", draft.get("email_id"))
     return {"status": "DISCARDED", "draft": updated}
+
+
+def extract_document_text(filename: str, raw_bytes: bytes, max_chars: int = 16000) -> str:
+    """Extract clean readable text from uploaded .pdf, .docx, .txt, .md, .csv, or .json files."""
+    ext = Path(filename).suffix.lower()
+    if ext == ".pdf":
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        pages = [p.extract_text() or "" for p in reader.pages]
+        text = "\n\n".join(pages)
+    elif ext == ".docx":
+        import docx
+
+        document = docx.Document(io.BytesIO(raw_bytes))
+        text = "\n".join(p.text for p in document.paragraphs if p.text.strip())
+    elif ext in {".txt", ".md", ".csv", ".json", ".log", ".html"}:
+        text = raw_bytes.decode("utf-8", errors="replace")
+    else:
+        raise ValueError(
+            f"Unsupported document type '{ext}'. Supported: .pdf, .docx, .txt, .md, .csv, .json"
+        )
+
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError(f"No readable text found inside '{filename}'.")
+    return cleaned[:max_chars]
 
 
 # Groq / OpenAI-compatible function-calling schemas
@@ -405,6 +450,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_skills_rag",
+            "description": (
+                "Search the local ChromaDB RAG knowledge base of loaded skills "
+                "(`emails` for marketing & sequence copywriting, `humanizer-zh` for natural humanizing/de-AI editing, "
+                "`recipe-draft-email-from-doc` for drafting emails from documents)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What guidance or template to retrieve"},
+                    "skill_name": {
+                        "type": "string",
+                        "description": "Optional skill filter: emails, humanizer-zh, or recipe-draft-email-from-doc",
+                    },
+                    "top_k": {"type": "integer", "description": "Number of chunks to retrieve (default 4)"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
 
@@ -442,6 +510,13 @@ def execute_tool(name: str, arguments_json: str) -> str:
         "send_approved_draft": lambda a: send_approved_draft(draft_id=int(a["draft_id"])),
         "discard_draft": lambda a: discard_draft(draft_id=int(a["draft_id"])),
         "get_inbox_stats": lambda _a: get_stats(),
+        "search_skills_rag": lambda a: {
+            "results": search_skills_rag(
+                query=a["query"],
+                skill_name=a.get("skill_name"),
+                top_k=int(a.get("top_k", 4)),
+            )
+        },
     }
 
     handler = dispatch.get(name)

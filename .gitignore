@@ -6,5 +6,6 @@ __pycache__/
 *.db-shm
 .venv/
 venv/
+database/skills_rag/
 frontend/node_modules/
 frontend/dist/

@@ -33,9 +33,13 @@ const PRESETS = {
 const TONES = ["Direct", "Warm", "Executive"];
 
 async function apiFetch(path, options = {}) {
+  const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
+  const headers = isFormData
+    ? { ...(options.headers || {}) }
+    : { "Content-Type": "application/json", ...(options.headers || {}) };
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -67,8 +71,20 @@ export default function App() {
   const [wordCount, setWordCount] = useState(0);
 
   const [isGenerating, setIsGenerating] = useState(false);
+  const [generatingMode, setGeneratingMode] = useState("standard");
   const [isHumanizing, setIsHumanizing] = useState(false);
+  const [isSavingDraft, setIsSavingDraft] = useState(false);
   const [isSending, setIsSending] = useState(false);
+
+  // Document upload / drag-and-drop state (Prompt RAG)
+  const [attachedDoc, setAttachedDoc] = useState(null); // { filename, text, char_count }
+  const [isUploadingDoc, setIsUploadingDoc] = useState(false);
+  const [isDraggingDoc, setIsDraggingDoc] = useState(false);
+  const fileInputRef = useRef(null);
+
+  // Outgoing email file attachments (Compose toolbar)
+  const [emailAttachments, setEmailAttachments] = useState([]); // [{ filename, content_type, size, data_b64 }]
+  const attachInputRef = useRef(null);
 
   const [banner, setBanner] = useState(null); // { type: 'success' | 'error', text: string }
 
@@ -125,25 +141,58 @@ export default function App() {
     setTimeout(() => setEditorHtml(p.body), 0);
   }
 
-  async function handleGenerate() {
+  async function uploadDocumentFile(file) {
+    if (!file) return;
+    setIsUploadingDoc(true);
+    setBanner(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await apiFetch("/api/upload-doc", {
+        method: "POST",
+        body: form,
+      });
+      setAttachedDoc(res);
+      setBanner({
+        type: "success",
+        text: `Attached ${res.filename} (${res.char_count.toLocaleString()} chars) — ready to draft with recipe-draft-email-from-doc`,
+      });
+    } catch (err) {
+      setBanner({ type: "error", text: err.message });
+    } finally {
+      setIsUploadingDoc(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  async function handleGenerate(mode = "standard") {
     const trimmed = prompt.trim();
-    if (!trimmed || isGenerating) return;
+    if ((!trimmed && !attachedDoc) || isGenerating) return;
     setIsGenerating(true);
+    setGeneratingMode(mode);
     setBanner(null);
     setEditorVisible(true);
     setEditorMinimized(false);
-    setDraftStatus("Generating...");
+    setDraftStatus(mode === "marketing" ? "Drafting marketing..." : "Generating...");
 
     try {
       const res = await apiFetch("/api/generate", {
         method: "POST",
-        body: JSON.stringify({ prompt: trimmed, tone: selectedTone }),
+        body: JSON.stringify({
+          prompt: trimmed,
+          tone: selectedTone,
+          mode,
+          doc_text: attachedDoc?.text || null,
+          doc_name: attachedDoc?.filename || null,
+        }),
       });
       if (res.to_email) setEmailTo(res.to_email);
       if (res.subject) setEmailSubject(res.subject);
       setCurrentDraftId(res.draft_id || null);
       setEditorHtml(res.html_body || "<p></p>");
-      setDraftStatus(`${selectedTone} draft`);
+      setDraftStatus(
+        res.skill_used ? `${selectedTone} · ${res.skill_used}` : `${selectedTone} draft`
+      );
       await refreshData();
     } catch (err) {
       setDraftStatus("Generation failed");
@@ -171,14 +220,87 @@ export default function App() {
       });
       if (res.subject) setEmailSubject(res.subject);
       if (res.html_body) setEditorHtml(res.html_body);
-      setDraftStatus("Humanized");
+      setDraftStatus(`Humanized (${res.skill_used || "humanizer-zh"})`);
       await refreshData();
     } catch (err) {
-      setDraftStatus("Ready to edit");
+      setDraftStatus("Ready");
       setBanner({ type: "error", text: err.message });
     } finally {
       setIsHumanizing(false);
     }
+  }
+
+  async function handleSaveAsDraft() {
+    const html = editorRef.current?.innerHTML || "";
+    const plain = (editorRef.current?.innerText || "").trim();
+    if (!emailTo.trim() && !emailSubject.trim() && !plain) {
+      setBanner({ type: "error", text: "Write something before saving as a draft." });
+      return;
+    }
+    setIsSavingDraft(true);
+    setBanner(null);
+
+    try {
+      let savedDraft;
+      if (currentDraftId) {
+        const res = await apiFetch(`/api/drafts/${currentDraftId}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            to_email: emailTo.trim() || "recipient@example.com",
+            subject: emailSubject.trim() || "(No Subject)",
+            body: html,
+          }),
+        });
+        savedDraft = res.draft;
+      } else {
+        const res = await apiFetch("/api/drafts", {
+          method: "POST",
+          body: JSON.stringify({
+            to_email: emailTo.trim() || "recipient@example.com",
+            subject: emailSubject.trim() || "(No Subject)",
+            body: html,
+          }),
+        });
+        savedDraft = res.draft;
+        setCurrentDraftId(savedDraft?.id || null);
+      }
+      setDraftStatus(`Draft #${savedDraft?.id} saved`);
+      setBanner({ type: "success", text: `Saved Draft #${savedDraft?.id}` });
+      await refreshData();
+    } catch (err) {
+      setBanner({ type: "error", text: err.message });
+    } finally {
+      setIsSavingDraft(false);
+    }
+  }
+
+  async function handlePickEmailAttachments(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const loaded = [];
+    for (const file of files) {
+      if (file.size > 15 * 1024 * 1024) {
+        setBanner({ type: "error", text: `'${file.name}' exceeds 15 MB attachment limit.` });
+        continue;
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+        reader.readAsDataURL(file);
+      });
+      const b64 = String(dataUrl).split(",")[1] || "";
+      loaded.push({
+        filename: file.name,
+        content_type: file.type || "application/octet-stream",
+        size: file.size,
+        data_b64: b64,
+      });
+    }
+    if (loaded.length) {
+      setEmailAttachments((prev) => [...prev, ...loaded]);
+    }
+    if (attachInputRef.current) attachInputRef.current.value = "";
   }
 
   async function handleSendEmail() {
@@ -203,11 +325,17 @@ export default function App() {
           html_body: html,
           plain_body: plain,
           draft_id: currentDraftId,
+          attachments: emailAttachments.map((a) => ({
+            filename: a.filename,
+            content_type: a.content_type,
+            data_b64: a.data_b64,
+          })),
         }),
       });
       setDraftStatus("Sent");
       setBanner({ type: "success", text: `Email sent to ${recipient}` });
       setCurrentDraftId(null);
+      setEmailAttachments([]);
       await refreshData();
     } catch (err) {
       setBanner({ type: "error", text: err.message });
@@ -227,6 +355,7 @@ export default function App() {
     }
     if (idToDiscard === currentDraftId) {
       setCurrentDraftId(null);
+      setEmailAttachments([]);
       setEmailTo("");
       setEmailCc("");
       setEmailBcc("");
@@ -239,6 +368,8 @@ export default function App() {
 
   function handleResetSession() {
     setPrompt("");
+    setAttachedDoc(null);
+    setEmailAttachments([]);
     setEmailTo("");
     setEmailCc("");
     setEmailBcc("");
@@ -381,16 +512,77 @@ export default function App() {
         {/* COMPOSE VIEW */}
         {activeNav === "compose" && (
           <>
-            {/* 1. Prompt Box Card */}
-            <article className="bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
+            {/* 1. Prompt Box Card (Supports Drag & Drop Document Upload) */}
+            <article
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingDoc(true);
+              }}
+              onDragLeave={() => setIsDraggingDoc(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingDoc(false);
+                const droppedFile = e.dataTransfer?.files?.[0];
+                if (droppedFile) uploadDocumentFile(droppedFile);
+              }}
+              className={`border rounded-lg p-gutter-lg flex flex-col gap-gutter-md transition-colors duration-state-change ease-state-change ${
+                isDraggingDoc
+                  ? "bg-accent-container border-accent"
+                  : "bg-surface-container-lowest border-outline-variant"
+              }`}
+            >
               <header className="flex flex-wrap items-center justify-between gap-gutter-sm">
                 <div className="flex items-center gap-gutter-sm">
                   <h2 className="font-title text-title-lg text-on-surface">Prompt</h2>
-                  <span className="rounded-full bg-accent-container text-on-accent-container px-2.5 py-0.5 font-label text-label-md">
-                    Step 1
-                  </span>
+                </div>
+
+                <div className="flex items-center gap-gutter-sm">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".pdf,.docx,.txt,.md,.csv,.json"
+                    hidden
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) uploadDocumentFile(f);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={isUploadingDoc}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-on-surface border border-outline-variant px-3 py-1 font-label text-label-md transition-colors duration-state-change ease-state-change cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">
+                      upload_file
+                    </span>
+                    <span>{isUploadingDoc ? "Reading doc..." : "Attach Doc"}</span>
+                  </button>
                 </div>
               </header>
+
+              {attachedDoc && (
+                <div className="flex items-center justify-between gap-gutter-sm rounded DEFAULT border border-outline-variant bg-accent-container/60 px-gutter-md py-2">
+                  <div className="flex items-center gap-gutter-sm min-w-0">
+                    <span className="material-symbols-outlined text-title-md text-on-accent-container" aria-hidden="true">
+                      description
+                    </span>
+                    <span className="font-label text-label-md text-on-accent-container truncate">
+                      {attachedDoc.filename} ({attachedDoc.char_count.toLocaleString()} chars · uses recipe-draft-email-from-doc)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAttachedDoc(null)}
+                    aria-label="Remove attached document"
+                    className="inline-flex items-center justify-center w-6 h-6 rounded-full text-on-accent-container hover:bg-surface-container-lowest cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">
+                      close
+                    </span>
+                  </button>
+                </div>
+              )}
 
               <div className="flex flex-col gap-gutter-xs">
                 <label htmlFor="prompt-input" className="sr-only">
@@ -401,7 +593,7 @@ export default function App() {
                   rows={3}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
-                  placeholder="Describe who you're emailing, the goal, and any key points to include..."
+                  placeholder="Describe who you're emailing, or drag & drop a .pdf / .docx / .md / .txt doc here..."
                   className="w-full rounded DEFAULT border border-outline-variant bg-surface-container-low px-gutter-md py-3 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:border-accent focus:bg-surface-container-lowest focus:ring-1 focus:ring-accent focus:outline-none transition-colors duration-state-change ease-state-change resize-y"
                 />
               </div>
@@ -427,17 +619,39 @@ export default function App() {
                   ))}
                 </div>
 
-                <button
-                  type="button"
-                  disabled={isGenerating || !prompt.trim()}
-                  onClick={handleGenerate}
-                  className="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-2.5 rounded-full bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-opacity duration-state-change ease-state-change cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
-                    auto_awesome
-                  </span>
-                  <span>{isGenerating ? "Generating..." : "Generate Email"}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-gutter-sm">
+                  <button
+                    type="button"
+                    disabled={isGenerating || (!prompt.trim() && !attachedDoc)}
+                    onClick={() => handleGenerate("marketing")}
+                    className="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-2.5 rounded-full bg-secondary text-on-secondary border border-outline-variant font-label text-label-lg hover:bg-surface-container-high disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-colors duration-state-change ease-state-change cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-title-lg text-accent" aria-hidden="true">
+                      campaign
+                    </span>
+                    <span>
+                      {isGenerating && generatingMode === "marketing"
+                        ? "Drafting..."
+                        : "Email for Marketing"}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isGenerating || (!prompt.trim() && !attachedDoc)}
+                    onClick={() => handleGenerate("standard")}
+                    className="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-2.5 rounded-full bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-opacity duration-state-change ease-state-change cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                      auto_awesome
+                    </span>
+                    <span>
+                      {isGenerating && generatingMode === "standard"
+                        ? "Generating..."
+                        : "Generate Email"}
+                    </span>
+                  </button>
+                </div>
               </footer>
             </article>
 
@@ -600,6 +814,38 @@ export default function App() {
                         editorExpanded ? "min-h-96" : "min-h-60"
                       } px-gutter-lg py-gutter-md font-body text-body-lg text-on-surface flex flex-col gap-gutter-sm`}
                     />
+
+                    {/* Outgoing Email File Attachments */}
+                    {emailAttachments.length > 0 && (
+                      <div className="px-gutter-lg pb-gutter-sm flex flex-wrap gap-gutter-xs">
+                        {emailAttachments.map((att, idx) => (
+                          <div
+                            key={`${att.filename}-${idx}`}
+                            className="inline-flex items-center gap-gutter-xs rounded-full border border-outline-variant bg-surface-container px-3 py-1 font-label text-label-md text-on-surface"
+                          >
+                            <span className="material-symbols-outlined text-title-md text-accent" aria-hidden="true">
+                              attach_file
+                            </span>
+                            <span className="max-w-48 truncate">{att.filename}</span>
+                            <span className="text-on-surface-variant">
+                              ({Math.max(1, Math.round(att.size / 1024))} KB)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEmailAttachments((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              aria-label={`Remove ${att.filename}`}
+                              className="inline-flex items-center justify-center w-5 h-5 rounded-full text-on-surface-variant hover:text-error cursor-pointer"
+                            >
+                              <span className="material-symbols-outlined text-label-lg" aria-hidden="true">
+                                close
+                              </span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
 
                     {/* Bottom Formatting Pill Toolbar */}
                     {showFormatting && (
@@ -773,6 +1019,18 @@ export default function App() {
                           <span>{isHumanizing ? "Humanizing..." : "Humanize Email"}</span>
                         </button>
 
+                        <button
+                          type="button"
+                          disabled={isSavingDraft}
+                          onClick={handleSaveAsDraft}
+                          className="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-2 rounded-full bg-surface-container-lowest text-on-surface border border-outline-variant font-label text-label-lg hover:bg-surface-container-high disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-colors duration-state-change ease-state-change cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                            bookmark_add
+                          </span>
+                          <span>{isSavingDraft ? "Saving..." : "Save as Draft"}</span>
+                        </button>
+
                         <span className="w-px h-5 bg-outline-variant mx-1" aria-hidden="true" />
 
                         <button
@@ -787,6 +1045,24 @@ export default function App() {
                           }`}
                         >
                           <span>Aa</span>
+                        </button>
+                        <input
+                          ref={attachInputRef}
+                          type="file"
+                          multiple
+                          hidden
+                          onChange={(e) => handlePickEmailAttachments(e.target.files)}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => attachInputRef.current?.click()}
+                          aria-label="Attach files to send"
+                          title="Attach files to send"
+                          className="inline-flex items-center justify-center w-8 h-8 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-state-change ease-state-change cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                            attach_file
+                          </span>
                         </button>
                         <button
                           type="button"

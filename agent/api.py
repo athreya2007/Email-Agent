@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -27,7 +27,14 @@ from database import (  # noqa: E402
     update_draft,
     update_draft_status,
 )
-from tools import discard_draft, load_env_config, send_approved_draft, send_email_via_smtp  # noqa: E402
+from rag import ensure_skills_indexed, search_skills_rag  # noqa: E402
+from tools import (  # noqa: E402
+    discard_draft,
+    extract_document_text,
+    load_env_config,
+    send_approved_draft,
+    send_email_via_smtp,
+)
 
 DEMO_EMAILS: list[dict[str, Any]] = [
     {
@@ -67,6 +74,7 @@ DEMO_EMAILS: list[dict[str, Any]] = [
 
 load_env_config()
 init_db()
+SKILLS_INDEX_INFO = ensure_skills_indexed()
 
 app = FastAPI(title="Auto Email Agent API", version="1.0.0")
 
@@ -99,20 +107,36 @@ class PollRequest(BaseModel):
     demo: bool = False
 
 
+class DraftCreateRequest(BaseModel):
+    to_email: str = ""
+    subject: str = ""
+    body: str = ""
+
+
 class DraftPatchRequest(BaseModel):
+    to_email: str | None = None
     subject: str | None = None
     body: str | None = None
 
 
 class GenerateRequest(BaseModel):
-    prompt: str = Field(..., min_length=1)
+    prompt: str = ""
     tone: str = "Direct"
+    mode: str = "standard"
+    doc_text: str | None = None
+    doc_name: str | None = None
 
 
 class HumanizeRequest(BaseModel):
     subject: str = ""
     html_body: str = Field(..., min_length=1)
     draft_id: int | None = None
+
+
+class AttachmentItem(BaseModel):
+    filename: str
+    content_type: str | None = None
+    data_b64: str
 
 
 class SendComposedRequest(BaseModel):
@@ -123,6 +147,7 @@ class SendComposedRequest(BaseModel):
     html_body: str = ""
     plain_body: str = ""
     draft_id: int | None = None
+    attachments: list[AttachmentItem] = Field(default_factory=list)
 
 
 @app.get("/api/health")
@@ -133,6 +158,33 @@ def health() -> dict[str, Any]:
         "model": cfg["groq_model"],
         "groq_configured": bool(cfg["groq_api_key"]),
         "email_configured": bool(cfg["email_address"] and cfg["email_app_password"]),
+        "rag_skills": SKILLS_INDEX_INFO,
+    }
+
+
+@app.get("/api/skills")
+def get_skills(q: str | None = None, skill_name: str | None = None) -> dict[str, Any]:
+    info = ensure_skills_indexed()
+    hits = search_skills_rag(q, skill_name=skill_name, top_k=4) if q else []
+    return {"index": info, "matches": hits}
+
+
+@app.post("/api/upload-doc")
+async def upload_doc(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = await file.read()
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File exceeds 10 MB limit")
+    try:
+        text = extract_document_text(file.filename or "document.txt", raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to parse document: {exc}") from exc
+
+    return {
+        "filename": file.filename or "document.txt",
+        "text": text,
+        "char_count": len(text),
     }
 
 
@@ -157,6 +209,19 @@ def get_drafts(status: str = "PENDING", limit: int = 50) -> dict[str, Any]:
     return {"drafts": rows}
 
 
+@app.post("/api/drafts")
+def create_manual_draft(req: DraftCreateRequest) -> dict[str, Any]:
+    if not req.subject.strip() and not req.body.strip() and not req.to_email.strip():
+        raise HTTPException(status_code=400, detail="Draft cannot be completely empty.")
+    saved = create_draft(
+        to_email=req.to_email.strip() or "recipient@example.com",
+        subject=req.subject.strip() or "(No Subject)",
+        body=req.body,
+    )
+    log_action("SAVE_DRAFT", f"Saved Draft #{saved.get('id')}")
+    return {"draft": saved}
+
+
 @app.patch("/api/drafts/{draft_id}")
 def edit_draft(draft_id: int, req: DraftPatchRequest) -> dict[str, Any]:
     existing = get_draft(draft_id)
@@ -164,7 +229,12 @@ def edit_draft(draft_id: int, req: DraftPatchRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"Draft #{draft_id} not found")
     if existing["status"] != "PENDING":
         raise HTTPException(status_code=409, detail=f"Draft #{draft_id} is {existing['status']}")
-    updated = update_draft(draft_id, subject=req.subject, body=req.body)
+    updated = update_draft(
+        draft_id,
+        to_email=req.to_email,
+        subject=req.subject,
+        body=req.body,
+    )
     return {"draft": updated}
 
 
@@ -203,23 +273,37 @@ def poll_inbox(req: PollRequest) -> dict[str, Any]:
 
 @app.post("/api/generate")
 def generate_email_endpoint(req: GenerateRequest) -> dict[str, Any]:
+    effective_prompt = req.prompt.strip()
+    if not effective_prompt and req.doc_text:
+        effective_prompt = "Draft an email summarizing and communicating the key points from the attached document."
+    if not effective_prompt:
+        raise HTTPException(status_code=400, detail="Enter a prompt or attach a document.")
+
     try:
         bot = EmailAgent()
-        generated = bot.generate_email(req.prompt, tone=req.tone)
+        generated = bot.generate_email(
+            effective_prompt,
+            tone=req.tone,
+            mode=req.mode,
+            doc_text=req.doc_text,
+            doc_name=req.doc_name,
+        )
         to_email = generated.get("to_email") or ""
         subject = generated.get("subject") or "Draft Email"
         html_body = generated.get("html_body") or ""
+        skill_used = generated.get("skill_used")
         saved = create_draft(
             to_email=to_email or "recipient@example.com",
             subject=subject,
             body=html_body,
         )
-        log_action("GENERATE_EMAIL", f"Draft #{saved.get('id')} ({req.tone})")
+        log_action("GENERATE_EMAIL", f"Draft #{saved.get('id')} ({req.mode}, skill={skill_used})")
         return {
             "draft_id": saved.get("id"),
             "to_email": to_email,
             "subject": subject,
             "html_body": html_body,
+            "skill_used": skill_used,
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -232,9 +316,10 @@ def humanize_email_endpoint(req: HumanizeRequest) -> dict[str, Any]:
         rewritten = bot.humanize_email(req.subject, req.html_body)
         subject = rewritten.get("subject") or req.subject
         html_body = rewritten.get("html_body") or req.html_body
+        skill_used = rewritten.get("skill_used") or "humanizer-zh"
         if req.draft_id:
             update_draft(req.draft_id, subject=subject, body=html_body)
-        return {"subject": subject, "html_body": html_body}
+        return {"subject": subject, "html_body": html_body, "skill_used": skill_used}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -249,6 +334,7 @@ def send_composed_endpoint(req: SendComposedRequest) -> dict[str, Any]:
             cc=req.cc,
             bcc=req.bcc,
             html_body=req.html_body or None,
+            attachments=[a.model_dump() for a in req.attachments] if req.attachments else None,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
