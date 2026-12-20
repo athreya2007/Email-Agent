@@ -197,8 +197,11 @@ def send_email_via_smtp(
     subject: str,
     body: str,
     in_reply_to: str | None = None,
+    cc: str | None = None,
+    bcc: str | None = None,
+    html_body: str | None = None,
 ) -> dict[str, Any]:
-    """Send an email via SMTP SSL (called only after explicit draft approval)."""
+    """Send an email via SMTP SSL (called only after explicit user send/approval)."""
     cfg = load_env_config()
     addr = cfg["email_address"]
     pwd = cfg["email_app_password"]
@@ -207,23 +210,47 @@ def send_email_via_smtp(
             "Cannot send email: set EMAIL_ADDRESS and EMAIL_APP_PASSWORD in .env."
         )
 
-    _, clean_to = parseaddr(to_email)
-    target = clean_to or to_email.strip()
+    def _clean_list(raw: str | None) -> list[str]:
+        if not raw:
+            return []
+        out: list[str] = []
+        for part in raw.split(","):
+            _, parsed = parseaddr(part.strip())
+            if parsed:
+                out.append(parsed)
+        return out
+
+    to_list = _clean_list(to_email)
+    if not to_list:
+        raise RuntimeError("Recipient 'To' email address is required.")
+    cc_list = _clean_list(cc)
+    bcc_list = _clean_list(bcc)
 
     msg = EmailMessage()
     msg["From"] = addr
-    msg["To"] = target
+    msg["To"] = ", ".join(to_list)
+    if cc_list:
+        msg["Cc"] = ", ".join(cc_list)
     msg["Subject"] = subject.strip()
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
         msg["References"] = in_reply_to
-    msg.set_content(body)
 
+    plain_text = body.strip()
+    if html_body:
+        if not plain_text:
+            plain_text = BeautifulSoup(html_body, "html.parser").get_text("\n", strip=True)
+        msg.set_content(plain_text)
+        msg.add_alternative(html_body, subtype="html")
+    else:
+        msg.set_content(plain_text)
+
+    all_recipients = to_list + cc_list + bcc_list
     with smtplib.SMTP_SSL(cfg["smtp_host"], int(cfg["smtp_port"]), timeout=30) as smtp:
         smtp.login(addr, pwd)
-        smtp.send_message(msg)
+        smtp.send_message(msg, to_addrs=all_recipients)
 
-    return {"sent": True, "to": target, "subject": subject}
+    return {"sent": True, "to": ", ".join(to_list), "subject": subject}
 
 
 def send_approved_draft(draft_id: int) -> dict[str, Any]:

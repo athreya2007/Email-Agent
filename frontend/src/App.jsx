@@ -1,20 +1,36 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  Bot,
-  Check,
-  Inbox,
-  Mail,
-  RefreshCw,
-  Send,
-  Sparkles,
-  Trash2,
-} from "lucide-react";
 
-const QUICK_PROMPTS = [
-  "Show inbox stats and urgent emails",
-  "List all pending reply drafts",
-  "Summarize emails needing a reply",
-];
+const PRESETS = {
+  followup: {
+    label: "API Follow-up",
+    description: "Follow up on shared API benchmarks and propose a quick technical sync.",
+    prompt:
+      "Write a concise follow-up to Maya Chen at Linear (maya.chen@linear.app) regarding the Q1 API latency benchmarks we shared, and propose a 20-minute technical sync on Thursday afternoon.",
+    to: "maya.chen@linear.app",
+    subject: "Q1 API latency benchmarks + quick Thursday sync",
+    body: "<p>Hi Maya,</p><p>Following up on the Q1 API latency benchmarks we shared earlier this week. Our p99 response time dropped from <strong>184ms to 62ms</strong> after moving the ingestion queue to async batching.</p><p>Would you be open to a 20-minute sync this Thursday afternoon to walk through the trace data and confirm next steps for the rollout?</p><p>Best,<br>Bala</p>",
+  },
+  outreach: {
+    label: "Cold Outreach",
+    description: "Short outbound note introducing your product and requesting a 15-minute intro.",
+    prompt:
+      "Draft a short cold outreach email to Samira Patel at Vercel (samira.patel@vercel.com) introducing our autonomous incident triage agent and asking for 15 minutes next week.",
+    to: "samira.patel@vercel.com",
+    subject: "Cutting incident triage time by 60% for distributed teams",
+    body: "<p>Hi Samira,</p><p>I noticed your team has been scaling edge observability across multi-region deployments. We built an autonomous incident triage agent that correlates deploy diffs with p95 spikes in under 30 seconds.</p><p>Would you have 15 minutes next Tuesday to see how it handles a live failure replay?</p><p>Best,<br>Bala</p>",
+  },
+  update: {
+    label: "Release Update",
+    description: "Structured engineering changelog announcement for beta users.",
+    prompt:
+      "Write a product release update to our beta engineering users (beta-engineers@baladev.me) announcing webhook retry policies and improved Redis stream durability.",
+    to: "beta-engineers@baladev.me",
+    subject: "Release v2.4: Deterministic webhook retries & Redis durability",
+    body: "<p>Hey everyone,</p><p>We just shipped <strong>v2.4</strong> with two reliability upgrades requested by teams running high-throughput pipelines:</p><ul><li>Exponential backoff with idempotency keys for all webhook deliveries</li><li>Zero-loss Redis stream checkpointing during worker restarts</li></ul><p>Reply directly if you want early access to the new telemetry dashboard.</p><p>Cheers,<br>Bala</p>",
+  },
+};
+
+const TONES = ["Direct", "Warm", "Executive"];
 
 async function apiFetch(path, options = {}) {
   const res = await fetch(path, {
@@ -29,390 +45,902 @@ async function apiFetch(path, options = {}) {
 }
 
 export default function App() {
+  const [activeNav, setActiveNav] = useState("compose");
   const [health, setHealth] = useState(null);
-  const [stats, setStats] = useState({
-    total_emails: 0,
-    needs_reply: 0,
-    pending_drafts: 0,
-    sent_drafts: 0,
-  });
-  const [emails, setEmails] = useState([]);
-  const [drafts, setDrafts] = useState([]);
-  const [draftEdits, setDraftEdits] = useState({});
-  const [activeTab, setActiveTab] = useState("inbox");
-  const [categoryFilter, setCategoryFilter] = useState("");
-  const [notice, setNotice] = useState(null);
-  const [busyAction, setBusyAction] = useState(false);
 
-  const [messages, setMessages] = useState([
-    {
-      role: "assistant",
-      content:
-        "Hi! I'm your Auto Email Agent. Ask me to summarize your inbox, check urgent threads, or manage reply drafts.",
-    },
-  ]);
-  const [input, setInput] = useState("");
-  const [chatLoading, setChatLoading] = useState(false);
-  const chatEndRef = useRef(null);
+  // Prompt & Compose state (empty by default)
+  const [prompt, setPrompt] = useState("");
+  const [selectedTone, setSelectedTone] = useState("Direct");
+  const [emailTo, setEmailTo] = useState("");
+  const [emailCc, setEmailCc] = useState("");
+  const [emailBcc, setEmailBcc] = useState("");
+  const [showCc, setShowCc] = useState(false);
+  const [showBcc, setShowBcc] = useState(false);
+  const [emailSubject, setEmailSubject] = useState("");
+  const [currentDraftId, setCurrentDraftId] = useState(null);
 
-  async function refreshAll(selectedCategory = categoryFilter) {
+  const [editorVisible, setEditorVisible] = useState(true);
+  const [editorMinimized, setEditorMinimized] = useState(false);
+  const [editorExpanded, setEditorExpanded] = useState(false);
+  const [showFormatting, setShowFormatting] = useState(true);
+  const [draftStatus, setDraftStatus] = useState("Ready");
+  const [wordCount, setWordCount] = useState(0);
+
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [isHumanizing, setIsHumanizing] = useState(false);
+  const [isSending, setIsSending] = useState(false);
+
+  const [banner, setBanner] = useState(null); // { type: 'success' | 'error', text: string }
+
+  // Drafts & Sent lists from SQLite
+  const [pendingDrafts, setPendingDrafts] = useState([]);
+  const [sentDrafts, setSentDrafts] = useState([]);
+
+  const editorRef = useRef(null);
+
+  function syncWordCount() {
+    const text = (editorRef.current?.innerText || "").trim();
+    const count = text ? text.split(/\s+/).length : 0;
+    setWordCount(count);
+  }
+
+  function setEditorHtml(html) {
+    if (editorRef.current) {
+      editorRef.current.innerHTML = html;
+      syncWordCount();
+    }
+  }
+
+  async function refreshData() {
     try {
-      const emailUrl = selectedCategory
-        ? `/api/emails?category=${encodeURIComponent(selectedCategory)}`
-        : "/api/emails";
-      const [h, s, em, dr] = await Promise.all([
+      const [h, pend, sent] = await Promise.all([
         apiFetch("/api/health"),
-        apiFetch("/api/stats"),
-        apiFetch(emailUrl),
         apiFetch("/api/drafts?status=PENDING"),
+        apiFetch("/api/drafts?status=SENT"),
       ]);
       setHealth(h);
-      setStats(s);
-      setEmails(em.emails || []);
-      const pending = dr.drafts || [];
-      setDrafts(pending);
-      setDraftEdits((prev) => {
-        const next = { ...prev };
-        for (const d of pending) {
-          if (next[d.id] === undefined) {
-            next[d.id] = d.body;
-          }
-        }
-        return next;
-      });
-    } catch (err) {
-      setNotice({ type: "error", text: err.message });
+      setPendingDrafts(pend.drafts || []);
+      setSentDrafts(sent.drafts || []);
+    } catch {
+      // Backend might be restarting
     }
   }
 
   useEffect(() => {
-    refreshAll();
+    refreshData();
   }, []);
 
-  useEffect(() => {
-    refreshAll(categoryFilter);
-  }, [categoryFilter]);
+  function applyPreset(key) {
+    const p = PRESETS[key];
+    if (!p) return;
+    setActiveNav("compose");
+    setPrompt(p.prompt);
+    setEmailTo(p.to);
+    setEmailSubject(p.subject);
+    setCurrentDraftId(null);
+    setEditorVisible(true);
+    setEditorMinimized(false);
+    setBanner(null);
+    setDraftStatus("Ready to edit");
+    setTimeout(() => setEditorHtml(p.body), 0);
+  }
 
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, chatLoading]);
+  async function handleGenerate() {
+    const trimmed = prompt.trim();
+    if (!trimmed || isGenerating) return;
+    setIsGenerating(true);
+    setBanner(null);
+    setEditorVisible(true);
+    setEditorMinimized(false);
+    setDraftStatus("Generating...");
 
-  async function handlePoll(demo = false) {
-    setBusyAction(true);
-    setNotice(null);
     try {
-      const res = await apiFetch("/api/poll", {
+      const res = await apiFetch("/api/generate", {
         method: "POST",
-        body: JSON.stringify({ limit: 10, demo }),
+        body: JSON.stringify({ prompt: trimmed, tone: selectedTone }),
       });
-      setNotice({
-        type: "info",
-        text: `Processed ${res.processed} email(s), skipped ${res.skipped}, created ${res.drafts_created} draft(s).`,
-      });
-      await refreshAll();
+      if (res.to_email) setEmailTo(res.to_email);
+      if (res.subject) setEmailSubject(res.subject);
+      setCurrentDraftId(res.draft_id || null);
+      setEditorHtml(res.html_body || "<p></p>");
+      setDraftStatus(`${selectedTone} draft`);
+      await refreshData();
     } catch (err) {
-      setNotice({ type: "error", text: err.message });
+      setDraftStatus("Generation failed");
+      setBanner({ type: "error", text: err.message });
     } finally {
-      setBusyAction(false);
+      setIsGenerating(false);
     }
   }
 
-  async function handleSendChat(promptText) {
-    const text = (promptText ?? input).trim();
-    if (!text || chatLoading) return;
-
-    const historyPayload = messages.filter(
-      (m) => m.role === "user" || m.role === "assistant"
-    );
-    setMessages((prev) => [...prev, { role: "user", content: text }]);
-    if (!promptText) setInput("");
-    setChatLoading(true);
-    setNotice(null);
+  async function handleHumanize() {
+    const html = editorRef.current?.innerHTML || "";
+    if (!html.trim() || isHumanizing) return;
+    setIsHumanizing(true);
+    setBanner(null);
+    setDraftStatus("Humanizing...");
 
     try {
-      const res = await apiFetch("/api/chat", {
+      const res = await apiFetch("/api/humanize", {
         method: "POST",
-        body: JSON.stringify({ message: text, history: historyPayload }),
+        body: JSON.stringify({
+          subject: emailSubject,
+          html_body: html,
+          draft_id: currentDraftId,
+        }),
       });
-      setMessages((prev) => [...prev, { role: "assistant", content: res.reply }]);
-      await refreshAll();
+      if (res.subject) setEmailSubject(res.subject);
+      if (res.html_body) setEditorHtml(res.html_body);
+      setDraftStatus("Humanized");
+      await refreshData();
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        { role: "assistant", content: `Error: ${err.message}` },
-      ]);
+      setDraftStatus("Ready to edit");
+      setBanner({ type: "error", text: err.message });
     } finally {
-      setChatLoading(false);
+      setIsHumanizing(false);
     }
   }
 
-  async function handleSaveDraft(draftId) {
-    setBusyAction(true);
+  async function handleSendEmail() {
+    const recipient = emailTo.trim();
+    if (!recipient) {
+      setBanner({ type: "error", text: "Please enter a recipient email address." });
+      return;
+    }
+    const html = editorRef.current?.innerHTML || "";
+    const plain = editorRef.current?.innerText || "";
+    setIsSending(true);
+    setBanner(null);
+
     try {
-      await apiFetch(`/api/drafts/${draftId}`, {
-        method: "PATCH",
-        body: JSON.stringify({ body: draftEdits[draftId] ?? "" }),
+      await apiFetch("/api/send", {
+        method: "POST",
+        body: JSON.stringify({
+          to_email: recipient,
+          cc: showCc && emailCc.trim() ? emailCc.trim() : null,
+          bcc: showBcc && emailBcc.trim() ? emailBcc.trim() : null,
+          subject: emailSubject.trim() || "(No Subject)",
+          html_body: html,
+          plain_body: plain,
+          draft_id: currentDraftId,
+        }),
       });
-      setNotice({ type: "info", text: `Saved edits to Draft #${draftId}.` });
-      await refreshAll();
+      setDraftStatus("Sent");
+      setBanner({ type: "success", text: `Email sent to ${recipient}` });
+      setCurrentDraftId(null);
+      await refreshData();
     } catch (err) {
-      setNotice({ type: "error", text: err.message });
+      setBanner({ type: "error", text: err.message });
     } finally {
-      setBusyAction(false);
+      setIsSending(false);
     }
   }
 
-  async function handleSendDraft(draftId) {
-    setBusyAction(true);
-    setNotice(null);
-    try {
-      // Persist any unsaved textarea edits right before sending
-      if (draftEdits[draftId] !== undefined) {
-        await apiFetch(`/api/drafts/${draftId}`, {
-          method: "PATCH",
-          body: JSON.stringify({ body: draftEdits[draftId] }),
-        });
+  async function handleDiscardDraft(idToDiscard = currentDraftId) {
+    if (idToDiscard) {
+      try {
+        await apiFetch(`/api/drafts/${idToDiscard}/discard`, { method: "POST" });
+        await refreshData();
+      } catch {
+        // Ignore if already removed
       }
-      await apiFetch(`/api/drafts/${draftId}/send`, { method: "POST" });
-      setNotice({ type: "info", text: `Draft #${draftId} sent via SMTP!` });
-      await refreshAll();
-    } catch (err) {
-      setNotice({ type: "error", text: err.message });
-    } finally {
-      setBusyAction(false);
+    }
+    if (idToDiscard === currentDraftId) {
+      setCurrentDraftId(null);
+      setEmailTo("");
+      setEmailCc("");
+      setEmailBcc("");
+      setEmailSubject("");
+      setEditorHtml("");
+      setDraftStatus("Ready");
+      setBanner(null);
     }
   }
 
-  async function handleDiscardDraft(draftId) {
-    setBusyAction(true);
-    setNotice(null);
-    try {
-      await apiFetch(`/api/drafts/${draftId}/discard`, { method: "POST" });
-      setNotice({ type: "info", text: `Draft #${draftId} discarded.` });
-      await refreshAll();
-    } catch (err) {
-      setNotice({ type: "error", text: err.message });
-    } finally {
-      setBusyAction(false);
+  function handleResetSession() {
+    setPrompt("");
+    setEmailTo("");
+    setEmailCc("");
+    setEmailBcc("");
+    setEmailSubject("");
+    setCurrentDraftId(null);
+    setEditorVisible(true);
+    setEditorMinimized(false);
+    setEditorHtml("");
+    setDraftStatus("Ready");
+    setBanner(null);
+  }
+
+  function openDraftInCompose(d) {
+    setActiveNav("compose");
+    setEmailTo(d.to_email || "");
+    setEmailSubject(d.subject || "");
+    setCurrentDraftId(d.id);
+    setEditorVisible(true);
+    setEditorMinimized(false);
+    setDraftStatus(`Draft #${d.id}`);
+    setBanner(null);
+    const bodyHtml = d.body?.trim().startsWith("<")
+      ? d.body
+      : `<p>${(d.body || "").replace(/\n\n/g, "</p><p>").replace(/\n/g, "<br>")}</p>`;
+    setTimeout(() => setEditorHtml(bodyHtml), 0);
+  }
+
+  function execFormat(cmd, val = null) {
+    document.execCommand(cmd, false, val);
+    editorRef.current?.focus();
+    syncWordCount();
+  }
+
+  function handleInsertLink() {
+    const url = window.prompt("Enter link URL (https://...):");
+    if (url && url.trim()) {
+      execFormat("createLink", url.trim());
     }
   }
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-icon">
-            <Mail size={19} />
-          </div>
-          <div>
-            <h1>Auto Email Agent</h1>
-            <div className="brand-sub">
-              <span>Model: {health?.model || "loading..."}</span>
-              <span>·</span>
-              <span>
-                IMAP/SMTP:{" "}
-                {health?.email_configured ? "Connected" : "Not configured (use Demo or .env)"}
-              </span>
-            </div>
-          </div>
-        </div>
+    <div className="min-h-screen flex flex-col">
+      {/* Floating Pill Navigation (baladev.me style) */}
+      <header className="pt-gutter-lg px-page-margin flex justify-center">
+        <nav
+          aria-label="Primary navigation"
+          className="inline-flex flex-wrap items-center gap-gutter-lg rounded-full border border-outline-variant bg-surface-container-lowest px-gutter-lg py-2 shadow-sm"
+        >
+          {[
+            { id: "compose", label: "Compose" },
+            { id: "drafts", label: `Drafts${pendingDrafts.length ? ` (${pendingDrafts.length})` : ""}` },
+            { id: "sent", label: `Sent${sentDrafts.length ? ` (${sentDrafts.length})` : ""}` },
+            { id: "templates", label: "Templates" },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveNav(item.id)}
+              className={`font-label text-label-lg transition-colors duration-state-change ease-state-change cursor-pointer ${
+                activeNav === item.id
+                  ? "text-on-surface font-semibold"
+                  : "text-on-surface-variant hover:text-on-surface"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
 
-        <div className="top-actions">
-          <button onClick={() => handlePoll(false)} disabled={busyAction} className="primary">
-            <Inbox size={15} /> Poll Inbox
-          </button>
-          <button onClick={() => handlePoll(true)} disabled={busyAction}>
-            <Sparkles size={15} /> Demo Poll
-          </button>
-          <button onClick={() => refreshAll()} disabled={busyAction}>
-            <RefreshCw size={15} /> Refresh
-          </button>
-        </div>
+          <span className="w-px h-4 bg-outline-variant" aria-hidden="true" />
+
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-surface-container text-on-surface border border-outline-variant px-3 py-1 font-label text-label-md">
+            <span
+              className={`w-2 h-2 rounded-full ${
+                health?.groq_configured ? "bg-status-dot" : "bg-error"
+              }`}
+              aria-hidden="true"
+            />
+            <span>{health?.groq_configured ? "Agent Ready" : "Check API Key"}</span>
+          </span>
+        </nav>
       </header>
 
-      {notice && (
-        <div className={`banner ${notice.type}`}>
-          <span>{notice.text}</span>
-          <button onClick={() => setNotice(null)} style={{ padding: "2px 8px" }}>
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      <section className="stats-grid">
-        <div className="stat-card">
-          <div className="stat-label">Tracked Emails</div>
-          <div className="stat-val">{stats.total_emails}</div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Needs Reply</div>
-          <div className="stat-val">{stats.needs_reply}</div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Pending Drafts</div>
-          <div className="stat-val">{stats.pending_drafts}</div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Sent Replies</div>
-          <div className="stat-val">{stats.sent_drafts}</div>
-        </div>
-      </section>
-
-      <main className="workspace">
-        {/* Left: Interactive Agent Chat */}
-        <section className="panel">
-          <div className="panel-head">
-            <div className="panel-title">
-              <Bot size={16} /> Agent Chat
-            </div>
+      {/* Main Workspace */}
+      <main
+        className={`flex-1 w-full mx-auto px-page-margin py-gutter-xl flex flex-col gap-gutter-lg ${
+          editorExpanded ? "max-w-6xl" : "max-w-5xl"
+        }`}
+      >
+        {/* Page Header */}
+        <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-gutter-md">
+          <div className="flex flex-col gap-gutter-xs">
+            <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
+              Email <span className="text-accent">Agent</span>
+            </h1>
+            <p className="font-body text-body-lg text-on-surface-variant text-pretty max-w-prose">
+              Describe the email you want to send, refine the generated draft with rich formatting, humanize the tone, and deliver.
+            </p>
           </div>
 
-          <div className="chat-messages">
-            {messages.map((m, idx) => (
-              <div key={idx} className={`msg ${m.role}`}>
-                {m.content}
-              </div>
-            ))}
-            {chatLoading && <div className="msg assistant">Thinking...</div>}
-            <div ref={chatEndRef} />
-          </div>
-
-          <div className="quick-prompts">
-            {QUICK_PROMPTS.map((q) => (
-              <button
-                key={q}
-                type="button"
-                className="chip"
-                onClick={() => handleSendChat(q)}
-                disabled={chatLoading}
-              >
-                {q}
-              </button>
-            ))}
-          </div>
-
-          <form
-            className="chat-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleSendChat();
-            }}
-          >
-            <input
-              type="text"
-              placeholder="Ask the agent to triage, summarize, or draft a reply..."
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              disabled={chatLoading}
-            />
-            <button type="submit" className="primary" disabled={chatLoading || !input.trim()}>
-              <Send size={15} /> Send
+          <div className="flex items-center gap-gutter-sm">
+            <button
+              type="button"
+              onClick={handleResetSession}
+              className="inline-flex items-center gap-1.5 rounded-full bg-secondary text-on-secondary border border-outline-variant px-gutter-md py-2 font-label text-label-md hover:bg-surface-container-high transition-colors duration-state-change ease-state-change cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-title-md" aria-hidden="true">
+                refresh
+              </span>
+              <span>New Prompt</span>
             </button>
-          </form>
+          </div>
         </section>
 
-        {/* Right: Inbox & Pending Drafts Workbench */}
-        <section className="panel">
-          <div className="panel-head">
-            <div className="tabs">
-              <button
-                className={`tab-btn ${activeTab === "inbox" ? "active" : ""}`}
-                onClick={() => setActiveTab("inbox")}
-              >
-                Inbox ({emails.length})
-              </button>
-              <button
-                className={`tab-btn ${activeTab === "drafts" ? "active" : ""}`}
-                onClick={() => setActiveTab("drafts")}
-              >
-                Pending Drafts ({drafts.length})
-              </button>
+        {/* Sent / Error Banner */}
+        {banner && (
+          <div
+            role="status"
+            className={`rounded-md px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md ${
+              banner.type === "error"
+                ? "bg-error text-on-error"
+                : "bg-success text-on-success"
+            }`}
+          >
+            <div className="flex items-center gap-gutter-sm">
+              <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                {banner.type === "error" ? "error" : "check_circle"}
+              </span>
+              <span className="font-label text-label-lg">{banner.text}</span>
             </div>
-
-            {activeTab === "inbox" && (
-              <select
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                style={{ padding: "5px 9px", fontSize: "12.5px" }}
-              >
-                <option value="">All Categories</option>
-                <option value="urgent">urgent</option>
-                <option value="action_required">action_required</option>
-                <option value="meeting">meeting</option>
-                <option value="fyi">fyi</option>
-                <option value="newsletter">newsletter</option>
-                <option value="spam">spam</option>
-              </select>
-            )}
+            <button
+              type="button"
+              onClick={() => setBanner(null)}
+              className="font-label text-label-md underline cursor-pointer"
+            >
+              Dismiss
+            </button>
           </div>
+        )}
 
-          <div className="panel-body">
-            {activeTab === "inbox" ? (
-              emails.length === 0 ? (
-                <div className="empty">
-                  No triaged emails yet. Click <strong>Poll Inbox</strong> or{" "}
-                  <strong>Demo Poll</strong>.
+        {/* COMPOSE VIEW */}
+        {activeNav === "compose" && (
+          <>
+            {/* 1. Prompt Box Card */}
+            <article className="bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
+              <header className="flex flex-wrap items-center justify-between gap-gutter-sm">
+                <div className="flex items-center gap-gutter-sm">
+                  <h2 className="font-title text-title-lg text-on-surface">Prompt</h2>
+                  <span className="rounded-full bg-accent-container text-on-accent-container px-2.5 py-0.5 font-label text-label-md">
+                    Step 1
+                  </span>
                 </div>
-              ) : (
-                emails.map((em) => (
-                  <div key={em.id} className="item-card">
-                    <div className="item-top">
-                      <div className="item-subject">{em.subject}</div>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <span className={`badge b-${em.priority}`}>{em.priority}</span>
-                        <span className="badge b-blue">{em.category}</span>
+              </header>
+
+              <div className="flex flex-col gap-gutter-xs">
+                <label htmlFor="prompt-input" className="sr-only">
+                  Email generation prompt
+                </label>
+                <textarea
+                  id="prompt-input"
+                  rows={3}
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  placeholder="Describe who you're emailing, the goal, and any key points to include..."
+                  className="w-full rounded DEFAULT border border-outline-variant bg-surface-container-low px-gutter-md py-3 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:border-accent focus:bg-surface-container-lowest focus:ring-1 focus:ring-accent focus:outline-none transition-colors duration-state-change ease-state-change resize-y"
+                />
+              </div>
+
+              <footer className="flex flex-wrap items-center justify-between gap-gutter-md">
+                <div className="flex items-center gap-gutter-xs" role="group" aria-label="Draft tone">
+                  <span className="font-label text-label-md text-on-surface-variant mr-1">
+                    Tone:
+                  </span>
+                  {TONES.map((tone) => (
+                    <button
+                      key={tone}
+                      type="button"
+                      onClick={() => setSelectedTone(tone)}
+                      className={`rounded-full px-3 py-1 font-label text-label-md transition-colors duration-state-change ease-state-change cursor-pointer ${
+                        selectedTone === tone
+                          ? "bg-primary text-on-primary"
+                          : "bg-surface-container text-on-surface-variant hover:text-on-surface"
+                      }`}
+                    >
+                      {tone}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isGenerating || !prompt.trim()}
+                  onClick={handleGenerate}
+                  className="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-2.5 rounded-full bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-opacity duration-state-change ease-state-change cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                    auto_awesome
+                  </span>
+                  <span>{isGenerating ? "Generating..." : "Generate Email"}</span>
+                </button>
+              </footer>
+            </article>
+
+            {/* 2. Email Editing Box Card (Gmail-style compose window) */}
+            {editorVisible && (
+              <article className="bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden flex flex-col shadow-sm">
+                {/* Compose Window Title Bar */}
+                <header className="bg-surface-container-low border-b border-surface-container-high px-gutter-lg py-2.5 flex items-center justify-between gap-gutter-sm">
+                  <div className="flex items-center gap-gutter-sm">
+                    <h2 className="font-title text-title-md text-on-surface">New Message</h2>
+                    <span className="rounded-full bg-surface-container text-on-surface-variant px-2.5 py-0.5 font-label text-label-md">
+                      {draftStatus}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-gutter-sm">
+                    <span className="font-label text-label-sm text-on-surface-variant tabular-nums mr-1">
+                      {wordCount} {wordCount === 1 ? "word" : "words"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEditorMinimized((m) => !m)}
+                      aria-label="Minimize compose"
+                      title="Minimize"
+                      className="inline-flex items-center justify-center w-7 h-7 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-state-change ease-state-change cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-title-md" aria-hidden="true">
+                        minimize
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditorMinimized(false);
+                        setEditorExpanded((e) => !e);
+                      }}
+                      aria-label="Expand compose"
+                      title="Expand"
+                      className="inline-flex items-center justify-center w-7 h-7 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-state-change ease-state-change cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-title-md" aria-hidden="true">
+                        open_in_full
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditorVisible(false)}
+                      aria-label="Close compose"
+                      title="Close"
+                      className="inline-flex items-center justify-center w-7 h-7 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-state-change ease-state-change cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-title-md" aria-hidden="true">
+                        close
+                      </span>
+                    </button>
+                  </div>
+                </header>
+
+                {!editorMinimized && (
+                  <>
+                    {/* Borderless Hairline To & Subject Rows */}
+                    <div className="px-gutter-lg flex flex-col">
+                      <div className="flex items-center gap-gutter-sm border-b border-surface-container-high py-2">
+                        <label
+                          htmlFor="email-to"
+                          className="font-label text-label-lg text-on-surface-variant shrink-0"
+                        >
+                          To
+                        </label>
+                        <input
+                          id="email-to"
+                          type="email"
+                          value={emailTo}
+                          onChange={(e) => setEmailTo(e.target.value)}
+                          placeholder="recipient@company.com"
+                          inputMode="email"
+                          className="w-full border-0 bg-transparent px-1 py-1 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:ring-0 focus:outline-none"
+                        />
+                        <div className="flex items-center gap-gutter-sm shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setShowCc((v) => !v)}
+                            className="font-label text-label-md text-on-surface-variant hover:text-on-surface cursor-pointer"
+                          >
+                            Cc
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowBcc((v) => !v)}
+                            className="font-label text-label-md text-on-surface-variant hover:text-on-surface cursor-pointer"
+                          >
+                            Bcc
+                          </button>
+                        </div>
+                      </div>
+
+                      {showCc && (
+                        <div className="flex items-center gap-gutter-sm border-b border-surface-container-high py-2">
+                          <label
+                            htmlFor="email-cc"
+                            className="font-label text-label-lg text-on-surface-variant shrink-0"
+                          >
+                            Cc
+                          </label>
+                          <input
+                            id="email-cc"
+                            type="email"
+                            value={emailCc}
+                            onChange={(e) => setEmailCc(e.target.value)}
+                            placeholder="Add Cc recipients"
+                            className="w-full border-0 bg-transparent px-1 py-1 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:ring-0 focus:outline-none"
+                          />
+                        </div>
+                      )}
+
+                      {showBcc && (
+                        <div className="flex items-center gap-gutter-sm border-b border-surface-container-high py-2">
+                          <label
+                            htmlFor="email-bcc"
+                            className="font-label text-label-lg text-on-surface-variant shrink-0"
+                          >
+                            Bcc
+                          </label>
+                          <input
+                            id="email-bcc"
+                            type="email"
+                            value={emailBcc}
+                            onChange={(e) => setEmailBcc(e.target.value)}
+                            placeholder="Add Bcc recipients"
+                            className="w-full border-0 bg-transparent px-1 py-1 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:ring-0 focus:outline-none"
+                          />
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-gutter-sm border-b border-surface-container-high py-2">
+                        <label htmlFor="email-subject" className="sr-only">
+                          Subject
+                        </label>
+                        <input
+                          id="email-subject"
+                          type="text"
+                          value={emailSubject}
+                          onChange={(e) => setEmailSubject(e.target.value)}
+                          placeholder="Subject"
+                          className="w-full border-0 bg-transparent px-0 py-1 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:ring-0 focus:outline-none"
+                        />
                       </div>
                     </div>
-                    <div className="item-meta">
-                      From: {em.sender} {em.needs_reply ? "· Reply Needed" : ""}
-                    </div>
-                    <div style={{ fontSize: "13px" }}>{em.summary || em.body_preview}</div>
-                  </div>
-                ))
-              )
-            ) : drafts.length === 0 ? (
-              <div className="empty">No pending reply drafts waiting for approval.</div>
-            ) : (
-              drafts.map((d) => (
-                <div key={d.id} className="item-card">
-                  <div className="item-top">
-                    <div className="item-subject">
-                      Draft #{d.id} · {d.subject}
-                    </div>
-                    <span className="badge b-medium">{d.status}</span>
-                  </div>
-                  <div className="item-meta">To: {d.to_email}</div>
-                  <textarea
-                    className="draft-textarea"
-                    value={draftEdits[d.id] ?? d.body}
-                    onChange={(e) =>
-                      setDraftEdits((prev) => ({ ...prev, [d.id]: e.target.value }))
-                    }
-                  />
-                  <div className="draft-actions">
-                    <button onClick={() => handleSaveDraft(d.id)} disabled={busyAction}>
-                      Save Edit
-                    </button>
-                    <button
-                      className="success"
-                      onClick={() => handleSendDraft(d.id)}
-                      disabled={busyAction}
-                    >
-                      <Check size={14} /> Approve &amp; Send
-                    </button>
-                    <button
-                      className="danger"
-                      onClick={() => handleDiscardDraft(d.id)}
-                      disabled={busyAction}
-                    >
-                      <Trash2 size={14} /> Discard
-                    </button>
-                  </div>
-                </div>
-              ))
+
+                    {/* Seamless Editable Email Body */}
+                    <div
+                      ref={editorRef}
+                      contentEditable
+                      suppressContentEditableWarning
+                      onInput={syncWordCount}
+                      data-placeholder="Write your email or generate one from the prompt above..."
+                      role="textbox"
+                      aria-multiline="true"
+                      aria-label="Editable email body"
+                      className={`${
+                        editorExpanded ? "min-h-96" : "min-h-60"
+                      } px-gutter-lg py-gutter-md font-body text-body-lg text-on-surface flex flex-col gap-gutter-sm`}
+                    />
+
+                    {/* Bottom Formatting Pill Toolbar */}
+                    {showFormatting && (
+                      <div className="px-gutter-lg pb-gutter-sm overflow-x-auto">
+                        <div
+                          role="toolbar"
+                          aria-label="Email formatting toolbar"
+                          className="inline-flex items-center gap-1 rounded-full bg-surface-container border border-outline-variant px-gutter-md py-1.5 shrink-0"
+                        >
+                          <div className="relative inline-flex items-center">
+                            <select
+                              aria-label="Font family"
+                              onChange={(e) => execFormat("fontName", e.target.value)}
+                              className="appearance-none bg-none bg-transparent border-0 pr-5 pl-2 py-1 rounded-full font-label text-label-md text-on-surface hover:bg-surface-container-high focus:ring-0 cursor-pointer"
+                            >
+                              <option value="Instrument Sans, sans-serif">Sans Serif</option>
+                              <option value="Georgia, serif">Serif</option>
+                              <option value="Spline Sans Mono, monospace">Monospace</option>
+                            </select>
+                            <span
+                              className="material-symbols-outlined text-title-md text-on-surface-variant pointer-events-none -ml-4"
+                              aria-hidden="true"
+                            >
+                              arrow_drop_down
+                            </span>
+                          </div>
+
+                          <span className="w-px h-4 bg-outline-variant mx-1" aria-hidden="true" />
+
+                          <div className="relative inline-flex items-center">
+                            <select
+                              aria-label="Text size"
+                              onChange={(e) => execFormat("fontSize", e.target.value)}
+                              className="appearance-none bg-none bg-transparent border-0 pr-5 pl-2 py-1 rounded-full font-label text-label-md text-on-surface hover:bg-surface-container-high focus:ring-0 cursor-pointer"
+                            >
+                              <option value="3">TT Normal</option>
+                              <option value="2">TT Small</option>
+                              <option value="4">TT Large</option>
+                              <option value="5">TT Huge</option>
+                            </select>
+                            <span
+                              className="material-symbols-outlined text-title-md text-on-surface-variant pointer-events-none -ml-4"
+                              aria-hidden="true"
+                            >
+                              arrow_drop_down
+                            </span>
+                          </div>
+
+                          <span className="w-px h-4 bg-outline-variant mx-1" aria-hidden="true" />
+
+                          {[
+                            { cmd: "bold", icon: "format_bold", label: "Bold" },
+                            { cmd: "italic", icon: "format_italic", label: "Italic" },
+                            { cmd: "underline", icon: "format_underlined", label: "Underline" },
+                          ].map((b) => (
+                            <button
+                              key={b.cmd}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                execFormat(b.cmd);
+                              }}
+                              aria-label={b.label}
+                              title={b.label}
+                              className="inline-flex items-center justify-center w-8 h-8 rounded-full text-on-surface hover:bg-surface-container-high transition-colors duration-state-change ease-state-change cursor-pointer"
+                            >
+                              <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                                {b.icon}
+                              </span>
+                            </button>
+                          ))}
+
+                          <div className="relative inline-flex items-center">
+                            <select
+                              aria-label="Text color"
+                              onChange={(e) => execFormat("foreColor", e.target.value)}
+                              className="appearance-none bg-none bg-transparent border-0 pr-5 pl-2 py-1 rounded-full font-label text-label-md text-on-surface hover:bg-surface-container-high focus:ring-0 cursor-pointer"
+                            >
+                              <option value="#1A1A1F">A Default</option>
+                              <option value="#2563EB">A Cobalt</option>
+                              <option value="#64646D">A Muted</option>
+                              <option value="#0F8A52">A Green</option>
+                            </select>
+                            <span
+                              className="material-symbols-outlined text-title-md text-on-surface-variant pointer-events-none -ml-4"
+                              aria-hidden="true"
+                            >
+                              arrow_drop_down
+                            </span>
+                          </div>
+
+                          <span className="w-px h-4 bg-outline-variant mx-1" aria-hidden="true" />
+
+                          <div className="relative inline-flex items-center">
+                            <span
+                              className="material-symbols-outlined text-title-lg text-on-surface pl-1 pointer-events-none"
+                              aria-hidden="true"
+                            >
+                              format_align_left
+                            </span>
+                            <select
+                              aria-label="Text alignment"
+                              onChange={(e) => execFormat(e.target.value)}
+                              className="appearance-none bg-none bg-transparent border-0 pr-5 pl-1 py-1 rounded-full font-label text-label-md text-on-surface hover:bg-surface-container-high focus:ring-0 cursor-pointer"
+                            >
+                              <option value="justifyLeft">Left</option>
+                              <option value="justifyCenter">Center</option>
+                              <option value="justifyRight">Right</option>
+                              <option value="justifyFull">Justify</option>
+                            </select>
+                            <span
+                              className="material-symbols-outlined text-title-md text-on-surface-variant pointer-events-none -ml-4"
+                              aria-hidden="true"
+                            >
+                              arrow_drop_down
+                            </span>
+                          </div>
+
+                          {[
+                            { cmd: "insertOrderedList", icon: "format_list_numbered", label: "Numbered list" },
+                            { cmd: "insertUnorderedList", icon: "format_list_bulleted", label: "Bulleted list" },
+                            { cmd: "outdent", icon: "format_indent_decrease", label: "Decrease indent" },
+                            { cmd: "indent", icon: "format_indent_increase", label: "Increase indent" },
+                            { cmd: "formatBlock", val: "blockquote", icon: "format_quote", label: "Quote" },
+                            { cmd: "removeFormat", icon: "format_clear", label: "Clear formatting" },
+                          ].map((b) => (
+                            <button
+                              key={b.icon}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                execFormat(b.cmd, b.val || null);
+                              }}
+                              aria-label={b.label}
+                              title={b.label}
+                              className="inline-flex items-center justify-center w-8 h-8 rounded-full text-on-surface hover:bg-surface-container-high transition-colors duration-state-change ease-state-change cursor-pointer"
+                            >
+                              <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                                {b.icon}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Bottom Action Bar */}
+                    <footer className="px-gutter-lg pb-gutter-lg pt-gutter-xs flex flex-wrap items-center justify-between gap-gutter-md">
+                      <div className="flex flex-wrap items-center gap-gutter-sm">
+                        <button
+                          type="button"
+                          disabled={isSending}
+                          onClick={handleSendEmail}
+                          className="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-2 rounded-full bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-opacity duration-state-change ease-state-change cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                            send
+                          </span>
+                          <span>{isSending ? "Sending..." : "Send Email"}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isHumanizing}
+                          onClick={handleHumanize}
+                          className="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-2 rounded-full bg-secondary text-on-secondary border border-outline-variant font-label text-label-lg hover:bg-surface-container-high disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-colors duration-state-change ease-state-change cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                            psychology
+                          </span>
+                          <span>{isHumanizing ? "Humanizing..." : "Humanize Email"}</span>
+                        </button>
+
+                        <span className="w-px h-5 bg-outline-variant mx-1" aria-hidden="true" />
+
+                        <button
+                          type="button"
+                          onClick={() => setShowFormatting((v) => !v)}
+                          aria-label="Toggle formatting options"
+                          title="Formatting options"
+                          className={`inline-flex items-center justify-center w-8 h-8 rounded font-label text-label-md transition-opacity duration-state-change ease-state-change cursor-pointer ${
+                            showFormatting
+                              ? "bg-accent-container text-on-accent-container"
+                              : "text-on-surface-variant hover:bg-surface-container-high"
+                          }`}
+                        >
+                          <span>Aa</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleInsertLink}
+                          aria-label="Insert link"
+                          title="Insert link"
+                          className="inline-flex items-center justify-center w-8 h-8 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-state-change ease-state-change cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                            link
+                          </span>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDiscardDraft()}
+                        aria-label="Discard draft"
+                        title="Discard draft"
+                        className="inline-flex items-center justify-center w-8 h-8 rounded-full text-on-surface-variant hover:text-error hover:bg-surface-container-high transition-colors duration-state-change ease-state-change cursor-pointer"
+                      >
+                        <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                          delete_outline
+                        </span>
+                      </button>
+                    </footer>
+                  </>
+                )}
+              </article>
             )}
-          </div>
-        </section>
+          </>
+        )}
+
+        {/* DRAFTS VIEW */}
+        {activeNav === "drafts" && (
+          <section className="bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
+            <header className="flex items-center justify-between">
+              <h2 className="font-title text-title-lg text-on-surface">
+                Saved Drafts ({pendingDrafts.length})
+              </h2>
+              <button
+                type="button"
+                onClick={refreshData}
+                className="rounded-full bg-surface-container px-3 py-1 font-label text-label-md text-on-surface-variant hover:text-on-surface cursor-pointer"
+              >
+                Refresh
+              </button>
+            </header>
+
+            {pendingDrafts.length === 0 ? (
+              <p className="font-body text-body-md text-on-surface-variant py-6 text-center">
+                No pending drafts yet. Generate an email in Compose to create one.
+              </p>
+            ) : (
+              <div className="flex flex-col gap-gutter-sm">
+                {pendingDrafts.map((d) => (
+                  <div
+                    key={d.id}
+                    className="rounded DEFAULT border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-md"
+                  >
+                    <div className="flex flex-col gap-1 min-w-0">
+                      <div className="font-title text-title-md text-on-surface truncate">
+                        {d.subject}
+                      </div>
+                      <div className="font-label text-label-md text-on-surface-variant">
+                        To: {d.to_email} · Updated {d.updated_at}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-gutter-sm shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openDraftInCompose(d)}
+                        className="rounded-full bg-primary text-on-primary px-gutter-md py-1.5 font-label text-label-md cursor-pointer"
+                      >
+                        Open in Compose
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDiscardDraft(d.id)}
+                        className="rounded-full bg-secondary text-on-secondary border border-outline-variant px-gutter-md py-1.5 font-label text-label-md hover:text-error cursor-pointer"
+                      >
+                        Discard
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* SENT VIEW */}
+        {activeNav === "sent" && (
+          <section className="bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
+            <h2 className="font-title text-title-lg text-on-surface">
+              Sent Emails ({sentDrafts.length})
+            </h2>
+            {sentDrafts.length === 0 ? (
+              <p className="font-body text-body-md text-on-surface-variant py-6 text-center">
+                No sent emails recorded yet.
+              </p>
+            ) : (
+              <div className="flex flex-col gap-gutter-sm">
+                {sentDrafts.map((d) => (
+                  <div
+                    key={d.id}
+                    className="rounded DEFAULT border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col gap-1"
+                  >
+                    <div className="flex items-center justify-between gap-gutter-sm">
+                      <span className="font-title text-title-md text-on-surface">
+                        {d.subject}
+                      </span>
+                      <span className="rounded-full bg-accent-container text-on-accent-container px-2.5 py-0.5 font-label text-label-md">
+                        Sent
+                      </span>
+                    </div>
+                    <div className="font-label text-label-md text-on-surface-variant">
+                      To: {d.to_email} · {d.updated_at}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* TEMPLATES VIEW */}
+        {activeNav === "templates" && (
+          <section className="bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
+            <h2 className="font-title text-title-lg text-on-surface">Prompt Templates</h2>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter-md">
+              {Object.entries(PRESETS).map(([key, item]) => (
+                <div
+                  key={key}
+                  className="rounded DEFAULT border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col justify-between gap-gutter-md"
+                >
+                  <div className="flex flex-col gap-1">
+                    <h3 className="font-title text-title-md text-on-surface">{item.label}</h3>
+                    <p className="font-body text-body-md text-on-surface-variant">
+                      {item.description}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset(key)}
+                    className="self-start rounded-full bg-primary text-on-primary px-gutter-md py-1.5 font-label text-label-md cursor-pointer"
+                  >
+                    Use Template
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
       </main>
     </div>
   );

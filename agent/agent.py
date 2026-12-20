@@ -156,6 +156,87 @@ class EmailAgent:
         content = resp.choices[0].message.content or "{}"
         return json.loads(content)
 
+    def generate_email(self, prompt: str, tone: str = "Direct") -> dict[str, Any]:
+        """Generate a ready-to-edit email draft (To, Subject, clean HTML body) from a prompt."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "to_email": {"type": ["string", "null"]},
+                "subject": {"type": "string"},
+                "html_body": {"type": "string"},
+            },
+            "required": ["to_email", "subject", "html_body"],
+            "additionalProperties": False,
+        }
+
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            temperature=0.3,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        f"You are an expert email ghostwriter. Write an email in a '{tone}' tone based on the user's prompt.\n"
+                        "Rules:\n"
+                        "1. Extract a recipient email if mentioned in the prompt; otherwise return null for `to_email`.\n"
+                        "2. Write a crisp, specific `subject` line.\n"
+                        "3. Return `html_body` using clean semantic HTML paragraphs (`<p>...</p>`, `<strong>`, `<ul><li>`, `<br>`) "
+                        "suitable for a rich-text compose editor. Do not include <html> or <body> wrapper tags."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "email_generation",
+                    "strict": True,
+                    "schema": schema,
+                },
+            },
+        )
+        return json.loads(resp.choices[0].message.content or "{}")
+
+    def humanize_email(self, subject: str, html_body: str) -> dict[str, Any]:
+        """Rewrite an email draft to sound natural, warm, and authentically human."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string"},
+                "html_body": {"type": "string"},
+            },
+            "required": ["subject", "html_body"],
+            "additionalProperties": False,
+        }
+
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            temperature=0.4,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Rewrite the email so it sounds natural, conversational, and genuinely human—removing robotic "
+                        "AI phrasing while preserving all concrete facts, numbers, names, and intent. "
+                        "Return clean HTML paragraphs (`<p>`, `<strong>`, `<ul><li>`, `<br>`) with no <html>/<body> wrappers."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Subject: {subject}\n\nCurrent Draft HTML:\n{html_body[:6000]}",
+                },
+            ],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "email_humanize",
+                    "strict": True,
+                    "schema": schema,
+                },
+            },
+        )
+        return json.loads(resp.choices[0].message.content or "{}")
+
     def process_inbox(
         self,
         limit: int = 10,

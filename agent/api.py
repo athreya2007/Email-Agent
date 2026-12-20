@@ -16,8 +16,18 @@ for p in (str(ROOT_DIR), str(AGENT_DIR)):
         sys.path.insert(0, p)
 
 from agent import EmailAgent  # noqa: E402
-from database import get_draft, get_stats, init_db, list_drafts, list_emails, update_draft  # noqa: E402
-from tools import discard_draft, load_env_config, send_approved_draft  # noqa: E402
+from database import (  # noqa: E402
+    create_draft,
+    get_draft,
+    get_stats,
+    init_db,
+    list_drafts,
+    list_emails,
+    log_action,
+    update_draft,
+    update_draft_status,
+)
+from tools import discard_draft, load_env_config, send_approved_draft, send_email_via_smtp  # noqa: E402
 
 DEMO_EMAILS: list[dict[str, Any]] = [
     {
@@ -94,6 +104,27 @@ class DraftPatchRequest(BaseModel):
     body: str | None = None
 
 
+class GenerateRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    tone: str = "Direct"
+
+
+class HumanizeRequest(BaseModel):
+    subject: str = ""
+    html_body: str = Field(..., min_length=1)
+    draft_id: int | None = None
+
+
+class SendComposedRequest(BaseModel):
+    to_email: str = Field(..., min_length=1)
+    cc: str | None = None
+    bcc: str | None = None
+    subject: str = ""
+    html_body: str = ""
+    plain_body: str = ""
+    draft_id: int | None = None
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     cfg = load_env_config()
@@ -168,6 +199,74 @@ def poll_inbox(req: PollRequest) -> dict[str, Any]:
     if report.get("error"):
         raise HTTPException(status_code=400, detail=report["error"])
     return report
+
+
+@app.post("/api/generate")
+def generate_email_endpoint(req: GenerateRequest) -> dict[str, Any]:
+    try:
+        bot = EmailAgent()
+        generated = bot.generate_email(req.prompt, tone=req.tone)
+        to_email = generated.get("to_email") or ""
+        subject = generated.get("subject") or "Draft Email"
+        html_body = generated.get("html_body") or ""
+        saved = create_draft(
+            to_email=to_email or "recipient@example.com",
+            subject=subject,
+            body=html_body,
+        )
+        log_action("GENERATE_EMAIL", f"Draft #{saved.get('id')} ({req.tone})")
+        return {
+            "draft_id": saved.get("id"),
+            "to_email": to_email,
+            "subject": subject,
+            "html_body": html_body,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/humanize")
+def humanize_email_endpoint(req: HumanizeRequest) -> dict[str, Any]:
+    try:
+        bot = EmailAgent()
+        rewritten = bot.humanize_email(req.subject, req.html_body)
+        subject = rewritten.get("subject") or req.subject
+        html_body = rewritten.get("html_body") or req.html_body
+        if req.draft_id:
+            update_draft(req.draft_id, subject=subject, body=html_body)
+        return {"subject": subject, "html_body": html_body}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/send")
+def send_composed_endpoint(req: SendComposedRequest) -> dict[str, Any]:
+    try:
+        smtp_res = send_email_via_smtp(
+            to_email=req.to_email,
+            subject=req.subject or "(No Subject)",
+            body=req.plain_body,
+            cc=req.cc,
+            bcc=req.bcc,
+            html_body=req.html_body or None,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    saved_body = req.html_body or req.plain_body
+    if req.draft_id and get_draft(req.draft_id):
+        update_draft(req.draft_id, subject=req.subject, body=saved_body)
+        draft = update_draft_status(req.draft_id, "SENT")
+    else:
+        created = create_draft(
+            to_email=req.to_email,
+            subject=req.subject or "(No Subject)",
+            body=saved_body,
+        )
+        draft = update_draft_status(created["id"], "SENT")
+
+    log_action("SEND_EMAIL", f"Sent to {req.to_email}")
+    return {"status": "SENT", "smtp": smtp_res, "draft": draft}
 
 
 @app.post("/api/chat")

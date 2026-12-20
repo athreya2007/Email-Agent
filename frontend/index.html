@@ -3,9 +3,96 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Auto Email Agent</title>
+    <title>Email Agent Dashboard — BalaDev</title>
+    <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+    <script id="tailwind-config">
+      /** @type {import('tailwindcss').Config} */
+      globalThis.tailwind = globalThis.tailwind || {};
+      globalThis.tailwind.config = {
+        darkMode: 'class',
+        theme: {
+          extend: {
+            colors: {
+              'primary': '#1A1A1F',
+              'on-primary': '#FFFFFF',
+              'secondary': '#F0F0F5',
+              'on-secondary': '#1A1A1F',
+              'accent': '#2563EB',
+              'on-accent': '#FFFFFF',
+              'accent-container': '#EEF0FF',
+              'on-accent-container': '#002A78',
+              'surface': '#F9F9F9',
+              'on-surface': '#1A1A1F',
+              'on-surface-variant': '#64646D',
+              'surface-container-lowest': '#FFFFFF',
+              'surface-container-low': '#F8F8FA',
+              'surface-container': '#F0F0F5',
+              'surface-container-high': '#EAEAF0',
+              'outline': '#64646D',
+              'outline-variant': '#D4D4DC',
+              'success': '#0F8A52',
+              'on-success': '#FFFFFF',
+              'status-dot': '#14AE68',
+              'error': '#BA1A1A',
+              'on-error': '#FFFFFF',
+            },
+            borderRadius: {
+              'sm': '4px',
+              'DEFAULT': '8px',
+              'md': '12px',
+              'lg': '16px',
+              'xl': '24px',
+              'full': '9999px',
+            },
+            spacing: {
+              'gutter-xs': '4px',
+              'gutter-sm': '8px',
+              'gutter-md': '16px',
+              'gutter-lg': '24px',
+              'gutter-xl': '32px',
+              'section': '48px',
+              'page-margin': '24px',
+            },
+            fontFamily: {
+              'display': ['"Wix Madefor Display"', 'sans-serif'],
+              'headline': ['"Wix Madefor Display"', 'sans-serif'],
+              'title': ['"Instrument Sans"', 'sans-serif'],
+              'body': ['"Instrument Sans"', 'sans-serif'],
+              'label': ['"Instrument Sans"', 'sans-serif'],
+            },
+            fontSize: {
+              'display-lg': ['40px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '600' }],
+              'display-lg-mobile': ['30px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '600' }],
+              'headline-lg': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '600' }],
+              'headline-md': ['22px', { lineHeight: '28px', letterSpacing: '-0.2px', fontWeight: '600' }],
+              'title-lg': ['18px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+              'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+              'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+              'body-md': ['14px', { lineHeight: '21px', letterSpacing: '0px', fontWeight: '400' }],
+              'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+              'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '500' }],
+              'label-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+            },
+            transitionDuration: {
+              'state-change': '120ms',
+              'surface-enter': '220ms',
+              'surface-exit': '150ms',
+            },
+            transitionTimingFunction: {
+              'state-change': 'ease-out',
+              'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+              'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+            },
+          },
+        },
+      };
+    </script>
+    <link href="https://fonts.googleapis.com/css2?family=Wix+Madefor+Display:wght@600&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Spline+Sans+Mono:wght@500&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=block" rel="stylesheet" />
   </head>
-  <body>
+  <body class="bg-surface text-on-surface font-body antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
