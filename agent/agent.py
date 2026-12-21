@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,25 @@ Safety rules:
 1. NEVER call `send_approved_draft` unless the user explicitly tells you to send a specific draft.
 2. Always use `create_reply_draft` when proposing replies so the user can review them first.
 3. Never fabricate email addresses, message IDs, or email contents."""
+
+
+def _extract_template_block(html: str) -> tuple[str, str, str] | None:
+    """If `html` is a full Postmark-style template, split into (prefix, inner_div_html, suffix)."""
+    marker = '<div class="f-fallback">'
+    start = html.find(marker)
+    if start == -1:
+        return None
+    inner_start = start + len(marker)
+    depth = 1
+    pos = inner_start
+    tag_re = re.compile(r"<(/?)div\b[^>]*>", re.IGNORECASE)
+    for m in tag_re.finditer(html, inner_start):
+        is_close = bool(m.group(1))
+        depth += -1 if is_close else 1
+        if depth == 0:
+            inner_end = m.start()
+            return html[:inner_start], html[inner_start:inner_end], html[inner_end:]
+    return None
 
 
 class EmailAgent:
@@ -271,9 +291,19 @@ class EmailAgent:
         )
         rag_context = "\n\n---\n\n".join(h["content"] for h in rag_hits)
 
+        split = _extract_template_block(html_body)
+        editable_html = split[1] if split else html_body
+        layout_rule = (
+            "3. Preserve the inner HTML structure (`<h1>`, `<p>`, `<table>`, `<a class=\"f-fallback button\">`) "
+            "while making the copy sound natural and human."
+            if split
+            else "3. Return clean HTML paragraphs (`<p>`, `<strong>`, `<ul><li>`, `<br>`) with no <html>/<body> wrappers."
+        )
+
         resp = self.client.chat.completions.create(
             model=self.model,
             temperature=0.35,
+            max_completion_tokens=8192,
             messages=[
                 {
                     "role": "system",
@@ -283,13 +313,13 @@ class EmailAgent:
                         "Core constraints from `humanizer-zh`:\n"
                         "1. Preserve all facts, numbers, names, dates, and level of certainty (never invent details or strengthen claims).\n"
                         "2. Remove robotic AI tells, hollow filler, 'not X, but Y' false contrasts, hype, and stiff template phrasing.\n"
-                        "3. Return clean HTML paragraphs (`<p>`, `<strong>`, `<ul><li>`, `<br>`) with no <html>/<body> wrappers.\n\n"
+                        f"{layout_rule}\n\n"
                         f"Retrieved `humanizer-zh` Skill Rules (RAG):\n{rag_context[:6500]}"
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"Subject: {subject}\n\nCurrent Draft HTML:\n{html_body[:6000]}",
+                    "content": f"Subject: {subject}\n\nCurrent Draft HTML:\n{editable_html[:14000]}",
                 },
             ],
             response_format={
@@ -302,7 +332,101 @@ class EmailAgent:
             },
         )
         out = json.loads(resp.choices[0].message.content or "{}")
+        if split and out.get("html_body"):
+            out["html_body"] = f"{split[0]}{out['html_body']}{split[2]}"
         out["skill_used"] = "humanizer-zh"
+        return out
+
+    def edit_email_draft(
+        self,
+        instruction: str,
+        subject: str,
+        html_body: str,
+        to_email: str = "",
+        tone: str = "Direct",
+        doc_text: str | None = None,
+        doc_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Edit an existing email draft or HTML template using user instructions and/or an attached doc."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "to_email": {"type": ["string", "null"]},
+                "subject": {"type": "string"},
+                "brand_name": {"type": ["string", "null"]},
+                "html_body": {"type": "string"},
+                "changes_summary": {"type": "string"},
+            },
+            "required": ["to_email", "subject", "brand_name", "html_body", "changes_summary"],
+            "additionalProperties": False,
+        }
+
+        skills_used: list[str] = ["template-editor"]
+        rag_sections: list[str] = []
+        if doc_text:
+            skills_used.append("recipe-draft-email-from-doc")
+            doc_hits = search_skills_rag(
+                query=f"draft or edit email from document {instruction}",
+                skill_name="recipe-draft-email-from-doc",
+                top_k=3,
+            )
+            rag_sections.extend(h["content"] for h in doc_hits)
+
+        split = _extract_template_block(html_body)
+        editable_html = split[1] if split else html_body
+        layout_rule = (
+            "You are editing ONLY the inner body block of a styled HTML email template. "
+            "Preserve its inner tags (`<h1>`, `<p>`, `<table class=\"attributes\">`, `<a class=\"f-fallback button\">`, inline styles) "
+            "while updating copy, links (`href`), and replacing `{{placeholders}}` / `[Bracket]` tokens with concrete values."
+            if split
+            else "Return clean semantic HTML paragraphs (`<p>`, `<strong>`, `<ul><li>`, `<br>`) with no <html>/<body> wrappers."
+        )
+
+        system_parts = [
+            f"You are an expert email editor working in a '{tone}' tone.",
+            "Edit the provided email content strictly according to the user's instruction and any attached document.",
+            f"Formatting rule: {layout_rule}",
+            "Set `brand_name` if a product/company name is specified so template masthead/footer `[Product Name]` can also be updated (else null).",
+            "Keep `to_email` as the updated recipient email if found in instruction/doc, else existing `to_email` (or null if empty).",
+        ]
+        if rag_sections:
+            system_parts.append("\nRetrieved Skill Guidelines (RAG):\n" + "\n---\n".join(rag_sections)[:4500])
+
+        user_parts = [
+            f"Edit Instruction: {instruction}",
+            f"Current To: {to_email or '(none)'}",
+            f"Current Subject: {subject or '(none)'}",
+        ]
+        if doc_text:
+            user_parts.append(f"\nAttached Document ({doc_name or 'document'}):\n{doc_text[:10000]}")
+        user_parts.append(f"\nEditable Email HTML:\n{editable_html[:14000]}")
+
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            temperature=0.2,
+            max_completion_tokens=8192,
+            messages=[
+                {"role": "system", "content": "\n".join(system_parts)},
+                {"role": "user", "content": "\n".join(user_parts)},
+            ],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "email_edit",
+                    "strict": True,
+                    "schema": schema,
+                },
+            },
+        )
+        out = json.loads(resp.choices[0].message.content or "{}")
+        if split and out.get("html_body"):
+            prefix, suffix = split[0], split[2]
+            brand = (out.get("brand_name") or "").strip()
+            if brand:
+                prefix = prefix.replace("[Product Name]", brand)
+                suffix = suffix.replace("[Product Name]", brand).replace("[Company Name, LLC]", brand)
+            out["html_body"] = f"{prefix}{out['html_body']}{suffix}"
+        out["skill_used"] = ", ".join(skills_used)
         return out
 
     def process_inbox(

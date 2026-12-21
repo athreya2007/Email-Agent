@@ -72,9 +72,22 @@ export default function App() {
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [generatingMode, setGeneratingMode] = useState("standard");
+  const [isEditingAi, setIsEditingAi] = useState(false);
   const [isHumanizing, setIsHumanizing] = useState(false);
   const [isSavingDraft, setIsSavingDraft] = useState(false);
   const [isSending, setIsSending] = useState(false);
+
+  // Loaded HTML email template mode (null = normal rich-text compose)
+  const [templateHtml, setTemplateHtml] = useState(null);
+  const [composeViewMode, setComposeViewMode] = useState("preview"); // "preview" | "html"
+
+  // Templates gallery state
+  const [templatesList, setTemplatesList] = useState([]);
+  const [templateStyleFilter, setTemplateStyleFilter] = useState("basic");
+  const [templateSearch, setTemplateSearch] = useState("");
+  const [selectedTemplate, setSelectedTemplate] = useState(null);
+  const [templatePreviewTab, setTemplatePreviewTab] = useState("visual"); // "visual" | "text"
+  const [loadingTemplate, setLoadingTemplate] = useState(false);
 
   // Document upload / drag-and-drop state (Prompt RAG)
   const [attachedDoc, setAttachedDoc] = useState(null); // { filename, text, char_count }
@@ -107,19 +120,83 @@ export default function App() {
     }
   }
 
+  function getCurrentHtmlBody() {
+    if (templateHtml !== null) return templateHtml;
+    return editorRef.current?.innerHTML || "";
+  }
+
+  function getCurrentPlainBody() {
+    if (templateHtml !== null) {
+      const tmp = document.createElement("div");
+      tmp.innerHTML = templateHtml;
+      return (tmp.innerText || tmp.textContent || "").trim();
+    }
+    return (editorRef.current?.innerText || "").trim();
+  }
+
+  function applyBodyContent(html) {
+    const isFull = /<!doctype|<table/i.test(html || "");
+    if (isFull) {
+      setTemplateHtml(html);
+      setComposeViewMode("preview");
+      const tmp = document.createElement("div");
+      tmp.innerHTML = html;
+      const t = (tmp.innerText || "").trim();
+      setWordCount(t ? t.split(/\s+/).length : 0);
+    } else {
+      setTemplateHtml(null);
+      setTimeout(() => setEditorHtml(html || ""), 0);
+    }
+  }
+
   async function refreshData() {
     try {
-      const [h, pend, sent] = await Promise.all([
+      const [h, pend, sent, tpls] = await Promise.all([
         apiFetch("/api/health"),
         apiFetch("/api/drafts?status=PENDING"),
         apiFetch("/api/drafts?status=SENT"),
+        apiFetch("/api/templates"),
       ]);
       setHealth(h);
       setPendingDrafts(pend.drafts || []);
       setSentDrafts(sent.drafts || []);
+      const list = tpls.templates || [];
+      setTemplatesList(list);
+      if (list.length > 0 && !selectedTemplate) {
+        const firstBasic = list.find((t) => t.style === "basic") || list[0];
+        selectTemplatePreview(firstBasic.id);
+      }
     } catch {
       // Backend might be restarting
     }
+  }
+
+  async function selectTemplatePreview(templateId) {
+    setLoadingTemplate(true);
+    try {
+      const detail = await apiFetch(`/api/templates/${templateId}`);
+      setSelectedTemplate(detail);
+      setTemplatePreviewTab("visual");
+    } catch (err) {
+      setBanner({ type: "error", text: err.message });
+    } finally {
+      setLoadingTemplate(false);
+    }
+  }
+
+  function handleUseSelectedTemplate() {
+    if (!selectedTemplate) return;
+    setActiveNav("compose");
+    setEmailSubject(selectedTemplate.subject_hint || selectedTemplate.name);
+    setCurrentDraftId(null);
+    setEditorVisible(true);
+    setEditorMinimized(false);
+    setBanner({
+      type: "success",
+      text: `Loaded "${selectedTemplate.name}" (${selectedTemplate.style}). Ask the agent to customize it or attach a doc!`,
+    });
+    setDraftStatus(`Template: ${selectedTemplate.name}`);
+    applyBodyContent(selectedTemplate.html || "");
   }
 
   useEffect(() => {
@@ -152,16 +229,38 @@ export default function App() {
         method: "POST",
         body: form,
       });
-      setAttachedDoc(res);
+      if (attachedDoc?.preview_url) {
+        URL.revokeObjectURL(attachedDoc.preview_url);
+      }
+      const previewUrl = res.is_image ? URL.createObjectURL(file) : null;
+      setAttachedDoc({ ...res, preview_url: previewUrl });
       setBanner({
         type: "success",
-        text: `Attached ${res.filename} (${res.char_count.toLocaleString()} chars) — ready to draft with recipe-draft-email-from-doc`,
+        text: res.is_image
+          ? `Attached image ${res.filename} (${res.width}×${res.height}) — extracted ${res.char_count.toLocaleString()} chars`
+          : `Attached ${res.filename} (${res.char_count.toLocaleString()} chars) — ready to draft with recipe-draft-email-from-doc`,
       });
     } catch (err) {
       setBanner({ type: "error", text: err.message });
     } finally {
       setIsUploadingDoc(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  function handlePromptPaste(e) {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgItem = items.find((it) => it.type && it.type.startsWith("image/"));
+    if (imgItem) {
+      const file = imgItem.getAsFile();
+      if (file) {
+        e.preventDefault();
+        const named =
+          file.name && file.name !== "image.png"
+            ? file
+            : new File([file], `pasted_${Date.now()}.png`, { type: file.type });
+        uploadDocumentFile(named);
+      }
     }
   }
 
@@ -189,7 +288,7 @@ export default function App() {
       if (res.to_email) setEmailTo(res.to_email);
       if (res.subject) setEmailSubject(res.subject);
       setCurrentDraftId(res.draft_id || null);
-      setEditorHtml(res.html_body || "<p></p>");
+      applyBodyContent(res.html_body || "<p></p>");
       setDraftStatus(
         res.skill_used ? `${selectedTone} · ${res.skill_used}` : `${selectedTone} draft`
       );
@@ -202,8 +301,54 @@ export default function App() {
     }
   }
 
+  async function handleEditWithAgent() {
+    const currentHtml = getCurrentHtmlBody();
+    const trimmed = prompt.trim();
+    if (!currentHtml.trim()) {
+      setBanner({ type: "error", text: "Load a template or write/generate a draft first before editing." });
+      return;
+    }
+    if (!trimmed && !attachedDoc) {
+      setBanner({ type: "error", text: "Enter edit instructions or attach a document for the agent to apply." });
+      return;
+    }
+    setIsEditingAi(true);
+    setBanner(null);
+    setEditorVisible(true);
+    setEditorMinimized(false);
+    setDraftStatus("Agent editing...");
+
+    try {
+      const res = await apiFetch("/api/edit-draft", {
+        method: "POST",
+        body: JSON.stringify({
+          instruction: trimmed,
+          to_email: emailTo,
+          subject: emailSubject,
+          html_body: currentHtml,
+          tone: selectedTone,
+          doc_text: attachedDoc?.text || null,
+          doc_name: attachedDoc?.filename || null,
+          draft_id: currentDraftId,
+        }),
+      });
+      if (res.to_email) setEmailTo(res.to_email);
+      if (res.subject) setEmailSubject(res.subject);
+      if (res.draft_id) setCurrentDraftId(res.draft_id);
+      if (res.html_body) applyBodyContent(res.html_body);
+      setDraftStatus(`Edited · ${res.skill_used || "template-editor"}`);
+      setBanner({ type: "success", text: res.changes_summary || "Draft updated by agent." });
+      await refreshData();
+    } catch (err) {
+      setDraftStatus("Edit failed");
+      setBanner({ type: "error", text: err.message });
+    } finally {
+      setIsEditingAi(false);
+    }
+  }
+
   async function handleHumanize() {
-    const html = editorRef.current?.innerHTML || "";
+    const html = getCurrentHtmlBody();
     if (!html.trim() || isHumanizing) return;
     setIsHumanizing(true);
     setBanner(null);
@@ -219,7 +364,7 @@ export default function App() {
         }),
       });
       if (res.subject) setEmailSubject(res.subject);
-      if (res.html_body) setEditorHtml(res.html_body);
+      if (res.html_body) applyBodyContent(res.html_body);
       setDraftStatus(`Humanized (${res.skill_used || "humanizer-zh"})`);
       await refreshData();
     } catch (err) {
@@ -231,8 +376,8 @@ export default function App() {
   }
 
   async function handleSaveAsDraft() {
-    const html = editorRef.current?.innerHTML || "";
-    const plain = (editorRef.current?.innerText || "").trim();
+    const html = getCurrentHtmlBody();
+    const plain = getCurrentPlainBody();
     if (!emailTo.trim() && !emailSubject.trim() && !plain) {
       setBanner({ type: "error", text: "Write something before saving as a draft." });
       return;
@@ -309,8 +454,8 @@ export default function App() {
       setBanner({ type: "error", text: "Please enter a recipient email address." });
       return;
     }
-    const html = editorRef.current?.innerHTML || "";
-    const plain = editorRef.current?.innerText || "";
+    const html = getCurrentHtmlBody();
+    const plain = getCurrentPlainBody();
     setIsSending(true);
     setBanner(null);
 
@@ -355,6 +500,7 @@ export default function App() {
     }
     if (idToDiscard === currentDraftId) {
       setCurrentDraftId(null);
+      setTemplateHtml(null);
       setEmailAttachments([]);
       setEmailTo("");
       setEmailCc("");
@@ -369,6 +515,7 @@ export default function App() {
   function handleResetSession() {
     setPrompt("");
     setAttachedDoc(null);
+    setTemplateHtml(null);
     setEmailAttachments([]);
     setEmailTo("");
     setEmailCc("");
@@ -394,7 +541,7 @@ export default function App() {
     const bodyHtml = d.body?.trim().startsWith("<")
       ? d.body
       : `<p>${(d.body || "").replace(/\n\n/g, "</p><p>").replace(/\n/g, "<br>")}</p>`;
-    setTimeout(() => setEditorHtml(bodyHtml), 0);
+    applyBodyContent(bodyHtml);
   }
 
   function execFormat(cmd, val = null) {
@@ -540,7 +687,7 @@ export default function App() {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".pdf,.docx,.txt,.md,.csv,.json"
+                    accept=".pdf,.docx,.txt,.md,.csv,.json,.png,.jpg,.jpeg,.webp,.gif,.bmp"
                     hidden
                     onChange={(e) => {
                       const f = e.target.files?.[0];
@@ -556,7 +703,7 @@ export default function App() {
                     <span className="material-symbols-outlined text-title-md" aria-hidden="true">
                       upload_file
                     </span>
-                    <span>{isUploadingDoc ? "Reading doc..." : "Attach Doc"}</span>
+                    <span>{isUploadingDoc ? "Reading..." : "Attach Doc / Image"}</span>
                   </button>
                 </div>
               </header>
@@ -564,17 +711,31 @@ export default function App() {
               {attachedDoc && (
                 <div className="flex items-center justify-between gap-gutter-sm rounded DEFAULT border border-outline-variant bg-accent-container/60 px-gutter-md py-2">
                   <div className="flex items-center gap-gutter-sm min-w-0">
-                    <span className="material-symbols-outlined text-title-md text-on-accent-container" aria-hidden="true">
-                      description
-                    </span>
+                    {attachedDoc.is_image && attachedDoc.preview_url ? (
+                      <img
+                        src={attachedDoc.preview_url}
+                        alt={attachedDoc.filename}
+                        className="w-10 h-10 rounded object-cover border border-outline-variant shrink-0 bg-white"
+                      />
+                    ) : (
+                      <span className="material-symbols-outlined text-title-md text-on-accent-container" aria-hidden="true">
+                        description
+                      </span>
+                    )}
                     <span className="font-label text-label-md text-on-accent-container truncate">
-                      {attachedDoc.filename} ({attachedDoc.char_count.toLocaleString()} chars · uses recipe-draft-email-from-doc)
+                      {attachedDoc.filename}
+                      {attachedDoc.is_image && attachedDoc.width
+                        ? ` (${attachedDoc.width}×${attachedDoc.height} · ${attachedDoc.char_count.toLocaleString()} chars)`
+                        : ` (${attachedDoc.char_count.toLocaleString()} chars · recipe-draft-email-from-doc)`}
                     </span>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setAttachedDoc(null)}
-                    aria-label="Remove attached document"
+                    onClick={() => {
+                      if (attachedDoc.preview_url) URL.revokeObjectURL(attachedDoc.preview_url);
+                      setAttachedDoc(null);
+                    }}
+                    aria-label="Remove attached file"
                     className="inline-flex items-center justify-center w-6 h-6 rounded-full text-on-accent-container hover:bg-surface-container-lowest cursor-pointer"
                   >
                     <span className="material-symbols-outlined text-title-md" aria-hidden="true">
@@ -593,7 +754,8 @@ export default function App() {
                   rows={3}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
-                  placeholder="Describe who you're emailing, or drag & drop a .pdf / .docx / .md / .txt doc here..."
+                  onPaste={handlePromptPaste}
+                  placeholder="Describe who you're emailing, paste a screenshot (Ctrl+V), or drag & drop a doc or image here..."
                   className="w-full rounded DEFAULT border border-outline-variant bg-surface-container-low px-gutter-md py-3 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:border-accent focus:bg-surface-container-lowest focus:ring-1 focus:ring-accent focus:outline-none transition-colors duration-state-change ease-state-change resize-y"
                 />
               </div>
@@ -620,6 +782,18 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-gutter-sm">
+                  <button
+                    type="button"
+                    disabled={isEditingAi || (!prompt.trim() && !attachedDoc)}
+                    onClick={handleEditWithAgent}
+                    className="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-2.5 rounded-full bg-accent-container text-on-accent-container border border-outline-variant font-label text-label-lg hover:opacity-90 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-opacity duration-state-change ease-state-change cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                      edit_note
+                    </span>
+                    <span>{isEditingAi ? "Editing..." : "Edit Draft with AI"}</span>
+                  </button>
+
                   <button
                     type="button"
                     disabled={isGenerating || (!prompt.trim() && !attachedDoc)}
@@ -660,11 +834,37 @@ export default function App() {
               <article className="bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden flex flex-col shadow-sm">
                 {/* Compose Window Title Bar */}
                 <header className="bg-surface-container-low border-b border-surface-container-high px-gutter-lg py-2.5 flex items-center justify-between gap-gutter-sm">
-                  <div className="flex items-center gap-gutter-sm">
+                  <div className="flex items-center gap-gutter-sm flex-wrap">
                     <h2 className="font-title text-title-md text-on-surface">New Message</h2>
                     <span className="rounded-full bg-surface-container text-on-surface-variant px-2.5 py-0.5 font-label text-label-md">
                       {draftStatus}
                     </span>
+                    {templateHtml !== null && (
+                      <div className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container p-0.5 ml-1">
+                        <button
+                          type="button"
+                          onClick={() => setComposeViewMode("preview")}
+                          className={`px-2.5 py-0.5 rounded-full font-label text-label-md cursor-pointer ${
+                            composeViewMode === "preview"
+                              ? "bg-surface-container-lowest text-on-surface shadow-sm"
+                              : "text-on-surface-variant"
+                          }`}
+                        >
+                          Preview
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setComposeViewMode("html")}
+                          className={`px-2.5 py-0.5 rounded-full font-label text-label-md cursor-pointer ${
+                            composeViewMode === "html"
+                              ? "bg-surface-container-lowest text-on-surface shadow-sm"
+                              : "text-on-surface-variant"
+                          }`}
+                        >
+                          Edit HTML
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-gutter-sm">
                     <span className="font-label text-label-sm text-on-surface-variant tabular-nums mr-1">
@@ -800,20 +1000,43 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Seamless Editable Email Body */}
-                    <div
-                      ref={editorRef}
-                      contentEditable
-                      suppressContentEditableWarning
-                      onInput={syncWordCount}
-                      data-placeholder="Write your email or generate one from the prompt above..."
-                      role="textbox"
-                      aria-multiline="true"
-                      aria-label="Editable email body"
-                      className={`${
-                        editorExpanded ? "min-h-96" : "min-h-60"
-                      } px-gutter-lg py-gutter-md font-body text-body-lg text-on-surface flex flex-col gap-gutter-sm`}
-                    />
+                    {/* Seamless Editable Email Body OR Styled HTML Template View */}
+                    {templateHtml !== null ? (
+                      composeViewMode === "preview" ? (
+                        <div className="px-gutter-lg py-gutter-md">
+                          <iframe
+                            title="Compose template preview"
+                            srcDoc={templateHtml}
+                            className={`w-full rounded border border-outline-variant bg-white ${
+                              editorExpanded ? "h-[560px]" : "h-[380px]"
+                            }`}
+                          />
+                        </div>
+                      ) : (
+                        <div className="px-gutter-lg py-gutter-md">
+                          <textarea
+                            value={templateHtml}
+                            onChange={(e) => setTemplateHtml(e.target.value)}
+                            rows={16}
+                            className="w-full rounded border border-outline-variant bg-surface-container-low p-3 font-mono text-label-md text-on-surface focus:border-accent focus:outline-none"
+                          />
+                        </div>
+                      )
+                    ) : (
+                      <div
+                        ref={editorRef}
+                        contentEditable
+                        suppressContentEditableWarning
+                        onInput={syncWordCount}
+                        data-placeholder="Write your email or generate one from the prompt above..."
+                        role="textbox"
+                        aria-multiline="true"
+                        aria-label="Editable email body"
+                        className={`${
+                          editorExpanded ? "min-h-96" : "min-h-60"
+                        } px-gutter-lg py-gutter-md font-body text-body-lg text-on-surface flex flex-col gap-gutter-sm`}
+                      />
+                    )}
 
                     {/* Outgoing Email File Attachments */}
                     {emailAttachments.length > 0 && (
@@ -1191,29 +1414,189 @@ export default function App() {
 
         {/* TEMPLATES VIEW */}
         {activeNav === "templates" && (
-          <section className="bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
-            <h2 className="font-title text-title-lg text-on-surface">Prompt Templates</h2>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter-md">
-              {Object.entries(PRESETS).map(([key, item]) => (
-                <div
-                  key={key}
-                  className="rounded DEFAULT border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col justify-between gap-gutter-md"
-                >
-                  <div className="flex flex-col gap-1">
-                    <h3 className="font-title text-title-md text-on-surface">{item.label}</h3>
-                    <p className="font-body text-body-md text-on-surface-variant">
-                      {item.description}
-                    </p>
-                  </div>
+          <section className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start">
+            {/* Left Column: Template List & Filters */}
+            <div className="lg:col-span-5 bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
+              <div className="flex items-center justify-between gap-gutter-sm">
+                <h2 className="font-title text-title-lg text-on-surface">
+                  Email Templates ({templatesList.length})
+                </h2>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-gutter-xs">
+                {["basic", "basic-full", "plain", "all"].map((st) => (
                   <button
+                    key={st}
                     type="button"
-                    onClick={() => applyPreset(key)}
-                    className="self-start rounded-full bg-primary text-on-primary px-gutter-md py-1.5 font-label text-label-md cursor-pointer"
+                    onClick={() => setTemplateStyleFilter(st)}
+                    className={`rounded-full px-3 py-1 font-label text-label-md cursor-pointer ${
+                      templateStyleFilter === st
+                        ? "bg-primary text-on-primary"
+                        : "bg-surface-container text-on-surface-variant hover:text-on-surface"
+                    }`}
                   >
-                    Use Template
+                    {st === "all" ? "All Styles" : st}
                   </button>
+                ))}
+              </div>
+
+              <input
+                type="search"
+                value={templateSearch}
+                onChange={(e) => setTemplateSearch(e.target.value)}
+                placeholder="Search templates (welcome, invoice, dunning...)"
+                className="w-full rounded DEFAULT border border-outline-variant bg-surface-container-low px-3 py-2 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:border-accent focus:outline-none"
+              />
+
+              <div className="flex flex-col gap-gutter-xs max-h-[540px] overflow-y-auto pr-1">
+                {templatesList
+                  .filter((t) => {
+                    if (templateStyleFilter !== "all" && t.style !== templateStyleFilter) {
+                      return false;
+                    }
+                    if (templateSearch.trim()) {
+                      const q = templateSearch.trim().toLowerCase();
+                      return (
+                        t.name.toLowerCase().includes(q) ||
+                        t.slug.toLowerCase().includes(q) ||
+                        t.text_preview.toLowerCase().includes(q)
+                      );
+                    }
+                    return true;
+                  })
+                  .map((t) => {
+                    const isSelected = selectedTemplate?.id === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => selectTemplatePreview(t.id)}
+                        className={`text-left rounded DEFAULT border p-3 flex flex-col gap-1 transition-colors duration-state-change ease-state-change cursor-pointer ${
+                          isSelected
+                            ? "border-accent bg-accent-container/40"
+                            : "border-outline-variant bg-surface-container-low hover:bg-surface-container"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-title text-title-md text-on-surface">
+                            {t.name}
+                          </span>
+                          <span className="rounded-full bg-surface-container text-on-surface-variant px-2 py-0.5 font-label text-label-sm">
+                            {t.style}
+                          </span>
+                        </div>
+                        <p className="font-body text-label-md text-on-surface-variant line-clamp-2">
+                          {t.text_preview || "HTML email template"}
+                        </p>
+                      </button>
+                    );
+                  })}
+                {templatesList.length === 0 && (
+                  <p className="font-body text-body-md text-on-surface-variant py-6 text-center">
+                    No templates found in frontend/email_templates/.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Right Column: Live Template Preview + Use This Template Button */}
+            <div className="lg:col-span-7 bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
+              {loadingTemplate ? (
+                <div className="py-24 text-center font-body text-body-md text-on-surface-variant">
+                  Loading template preview...
                 </div>
-              ))}
+              ) : selectedTemplate ? (
+                <>
+                  <header className="flex flex-wrap items-center justify-between gap-gutter-sm border-b border-outline-variant pb-3">
+                    <div className="flex flex-col gap-0.5">
+                      <div className="flex items-center gap-2">
+                        <h3 className="font-title text-title-lg text-on-surface">
+                          {selectedTemplate.name}
+                        </h3>
+                        <span className="rounded-full bg-accent-container text-on-accent-container px-2.5 py-0.5 font-label text-label-md">
+                          {selectedTemplate.style}
+                        </span>
+                      </div>
+                      <span className="font-label text-label-md text-on-surface-variant">
+                        Subject: {selectedTemplate.subject_hint}
+                      </span>
+                    </div>
+
+                    <div className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setTemplatePreviewTab("visual")}
+                        className={`px-3 py-1 rounded-full font-label text-label-md cursor-pointer ${
+                          templatePreviewTab === "visual"
+                            ? "bg-surface-container-lowest text-on-surface shadow-sm"
+                            : "text-on-surface-variant"
+                        }`}
+                      >
+                        Visual Preview
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTemplatePreviewTab("text")}
+                        className={`px-3 py-1 rounded-full font-label text-label-md cursor-pointer ${
+                          templatePreviewTab === "text"
+                            ? "bg-surface-container-lowest text-on-surface shadow-sm"
+                            : "text-on-surface-variant"
+                        }`}
+                      >
+                        Plain Text
+                      </button>
+                    </div>
+                  </header>
+
+                  {selectedTemplate.placeholders?.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-label text-label-md text-on-surface-variant mr-1">
+                        Variables:
+                      </span>
+                      {selectedTemplate.placeholders.map((ph) => (
+                        <span
+                          key={ph}
+                          className="rounded bg-surface-container px-2 py-0.5 font-mono text-label-sm text-on-surface"
+                        >
+                          {ph}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {templatePreviewTab === "visual" ? (
+                    <iframe
+                      title={`Preview of ${selectedTemplate.name}`}
+                      srcDoc={selectedTemplate.html}
+                      className="w-full h-[460px] rounded border border-outline-variant bg-white"
+                    />
+                  ) : (
+                    <pre className="w-full h-[460px] overflow-auto rounded border border-outline-variant bg-surface-container-low p-4 font-mono text-label-md text-on-surface whitespace-pre-wrap">
+                      {selectedTemplate.text}
+                    </pre>
+                  )}
+
+                  <footer className="flex items-center justify-between gap-gutter-md pt-2">
+                    <span className="font-body text-label-md text-on-surface-variant">
+                      Loads into Compose so you can edit manually or ask the AI agent to fill it from a prompt/document.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleUseSelectedTemplate}
+                      className="inline-flex items-center gap-gutter-sm rounded-full bg-primary text-on-primary px-gutter-lg py-2.5 font-label text-label-lg hover:opacity-90 shrink-0 cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                        edit_document
+                      </span>
+                      <span>Use this template</span>
+                    </button>
+                  </footer>
+                </>
+              ) : (
+                <div className="py-24 text-center font-body text-body-md text-on-surface-variant">
+                  Select a template on the left to preview it.
+                </div>
+              )}
             </div>
           </section>
         )}

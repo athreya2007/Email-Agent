@@ -30,7 +30,9 @@ from database import (  # noqa: E402
 from rag import ensure_skills_indexed, search_skills_rag  # noqa: E402
 from tools import (  # noqa: E402
     discard_draft,
-    extract_document_text,
+    extract_attachment_context,
+    get_email_template,
+    list_email_templates,
     load_env_config,
     send_approved_draft,
     send_email_via_smtp,
@@ -133,6 +135,17 @@ class HumanizeRequest(BaseModel):
     draft_id: int | None = None
 
 
+class EditDraftRequest(BaseModel):
+    instruction: str = ""
+    to_email: str = ""
+    subject: str = ""
+    html_body: str = Field(..., min_length=1)
+    tone: str = "Direct"
+    doc_text: str | None = None
+    doc_name: str | None = None
+    draft_id: int | None = None
+
+
 class AttachmentItem(BaseModel):
     filename: str
     content_type: str | None = None
@@ -172,19 +185,23 @@ def get_skills(q: str | None = None, skill_name: str | None = None) -> dict[str,
 @app.post("/api/upload-doc")
 async def upload_doc(file: UploadFile = File(...)) -> dict[str, Any]:
     raw = await file.read()
-    if len(raw) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="File exceeds 10 MB limit")
+    if len(raw) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File exceeds 15 MB limit")
     try:
-        text = extract_document_text(file.filename or "document.txt", raw)
+        info = extract_attachment_context(file.filename or "document.txt", raw)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to parse document: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"Failed to process attachment: {exc}") from exc
 
     return {
-        "filename": file.filename or "document.txt",
-        "text": text,
-        "char_count": len(text),
+        "filename": info["filename"],
+        "is_image": bool(info.get("is_image", False)),
+        "mime_type": info.get("mime_type"),
+        "width": info.get("width"),
+        "height": info.get("height"),
+        "text": info["text"],
+        "char_count": len(info["text"]),
     }
 
 
@@ -320,6 +337,70 @@ def humanize_email_endpoint(req: HumanizeRequest) -> dict[str, Any]:
         if req.draft_id:
             update_draft(req.draft_id, subject=subject, body=html_body)
         return {"subject": subject, "html_body": html_body, "skill_used": skill_used}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/templates")
+def get_templates_list(style: str | None = None) -> dict[str, Any]:
+    return {"templates": list_email_templates(style=style)}
+
+
+@app.get("/api/templates/{style}/{slug}")
+def get_single_template(style: str, slug: str) -> dict[str, Any]:
+    try:
+        return get_email_template(f"{style}/{slug}")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/edit-draft")
+def edit_draft_with_agent(req: EditDraftRequest) -> dict[str, Any]:
+    instruction = req.instruction.strip()
+    if not instruction and req.doc_text:
+        instruction = "Update and customize this email draft/template using the attached document's details."
+    if not instruction:
+        raise HTTPException(status_code=400, detail="Enter edit instructions or attach a document.")
+
+    try:
+        bot = EmailAgent()
+        edited = bot.edit_email_draft(
+            instruction=instruction,
+            subject=req.subject,
+            html_body=req.html_body,
+            to_email=req.to_email,
+            tone=req.tone,
+            doc_text=req.doc_text,
+            doc_name=req.doc_name,
+        )
+        new_to = edited.get("to_email") or req.to_email
+        new_subject = edited.get("subject") or req.subject
+        new_html = edited.get("html_body") or req.html_body
+        changes_summary = edited.get("changes_summary") or "Updated draft"
+        skill_used = edited.get("skill_used")
+
+        draft_id = req.draft_id
+        if draft_id and get_draft(draft_id):
+            update_draft(draft_id, to_email=new_to or None, subject=new_subject, body=new_html)
+        else:
+            saved = create_draft(
+                to_email=new_to or "recipient@example.com",
+                subject=new_subject or "(No Subject)",
+                body=new_html,
+            )
+            draft_id = saved.get("id")
+
+        log_action("EDIT_DRAFT_AI", f"Draft #{draft_id}: {changes_summary}")
+        return {
+            "draft_id": draft_id,
+            "to_email": new_to,
+            "subject": new_subject,
+            "html_body": new_html,
+            "changes_summary": changes_summary,
+            "skill_used": skill_used,
+        }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

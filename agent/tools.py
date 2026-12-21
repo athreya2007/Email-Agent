@@ -7,8 +7,12 @@ import io
 import json
 import mimetypes
 import os
+import re
+import shutil
 import smtplib
+import subprocess
 import sys
+import tempfile
 from email.header import decode_header
 from email.message import EmailMessage
 from email.utils import parseaddr
@@ -34,9 +38,12 @@ from database import (  # noqa: E402
     list_emails,
     log_action,
     save_email,
+    update_draft,
     update_draft_status,
 )
 from rag import search_skills_rag  # noqa: E402
+
+TEMPLATES_DIR = ROOT_DIR / "frontend" / "email_templates" / "templates-inlined"
 
 
 def load_env_config() -> dict[str, str]:
@@ -300,6 +307,178 @@ def discard_draft(draft_id: int) -> dict[str, Any]:
     return {"status": "DISCARDED", "draft": updated}
 
 
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+
+
+def _ocr_image_windows(image_path: Path) -> str:
+    """Extract text from an image using built-in Windows WinRT OCR (zero external deps)."""
+    if sys.platform != "win32":
+        return ""
+    ps_script = r"""
+param([string]$ImgPath)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+Function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImgPath)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) { exit 0 }
+$res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+Write-Output $res.Text
+"""
+    ps_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8") as tf:
+            tf.write(ps_script)
+            ps_path = Path(tf.name)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_path), str(image_path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+    finally:
+        if ps_path:
+            ps_path.unlink(missing_ok=True)
+
+
+def _describe_image_with_vision_api(raw_bytes: bytes, mime_type: str) -> str:
+    """Use optional GROQ_VISION_MODEL or GEMINI_API_KEY if configured in .env."""
+    cfg = load_env_config()
+    vision_model = (os.getenv("GROQ_VISION_MODEL") or "").strip()
+    if vision_model and cfg["groq_api_key"]:
+        try:
+            from groq import Groq
+
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            client = Groq(api_key=cfg["groq_api_key"])
+            resp = client.chat.completions.create(
+                model=vision_model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Transcribe all visible text accurately and briefly describe any key visual context needed to draft or edit an email.",
+                            },
+                            {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                        ],
+                    }
+                ],
+                max_completion_tokens=1024,
+            )
+            txt = (resp.choices[0].message.content or "").strip()
+            if txt:
+                return txt
+        except Exception:
+            pass
+
+    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if gemini_key:
+        try:
+            import google.generativeai as genai
+            from PIL import Image
+
+            genai.configure(api_key=gemini_key)
+            model = genai.GenerativeModel("gemini-2.0-flash")
+            pil_img = Image.open(io.BytesIO(raw_bytes))
+            resp = model.generate_content(
+                [
+                    "Transcribe all visible text accurately and briefly describe key visual details needed to draft or edit an email.",
+                    pil_img,
+                ]
+            )
+            txt = (getattr(resp, "text", "") or "").strip()
+            if txt:
+                return txt
+        except Exception:
+            pass
+
+    return ""
+
+
+def extract_image_context(filename: str, raw_bytes: bytes, max_chars: int = 16000) -> dict[str, Any]:
+    """Inspect an uploaded image, extract text via Vision API or local OCR, and return metadata."""
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            width, height = img.size
+            fmt = (img.format or Path(filename).suffix.lstrip(".") or "PNG").upper()
+            rgb_buf = io.BytesIO()
+            img.convert("RGB").save(rgb_buf, format="PNG")
+            png_bytes = rgb_buf.getvalue()
+    except Exception as exc:
+        raise ValueError(f"Could not read image '{filename}': {exc}") from exc
+
+    mime_type = mimetypes.guess_type(filename)[0] or "image/png"
+    extracted = _describe_image_with_vision_api(png_bytes, "image/png")
+
+    if not extracted:
+        tmp_img = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tf.write(png_bytes)
+                tmp_img = Path(tf.name)
+            extracted = _ocr_image_windows(tmp_img)
+            if not extracted and shutil.which("tesseract"):
+                proc = subprocess.run(
+                    ["tesseract", str(tmp_img), "stdout"],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if proc.returncode == 0:
+                    extracted = (proc.stdout or "").strip()
+        finally:
+            if tmp_img:
+                tmp_img.unlink(missing_ok=True)
+
+    header = f"[Attached Image: {filename} | {fmt} {width}x{height}]"
+    full_text = f"{header}\nExtracted Text:\n{extracted}" if extracted else (
+        f"{header}\n(No readable text detected via OCR; reference the image context from the user's prompt.)"
+    )
+    return {
+        "filename": filename,
+        "is_image": True,
+        "mime_type": mime_type,
+        "width": width,
+        "height": height,
+        "text": full_text[:max_chars],
+        "ocr_text": extracted[:max_chars],
+    }
+
+
+def extract_attachment_context(filename: str, raw_bytes: bytes, max_chars: int = 16000) -> dict[str, Any]:
+    """Extract readable context from either a document (.pdf/.docx/.txt/...) or image (.png/.jpg/...)."""
+    ext = Path(filename).suffix.lower()
+    if ext in IMAGE_EXTENSIONS:
+        return extract_image_context(filename, raw_bytes, max_chars=max_chars)
+    text = extract_document_text(filename, raw_bytes, max_chars=max_chars)
+    return {
+        "filename": filename,
+        "is_image": False,
+        "mime_type": mimetypes.guess_type(filename)[0] or "application/octet-stream",
+        "text": text,
+    }
+
+
 def extract_document_text(filename: str, raw_bytes: bytes, max_chars: int = 16000) -> str:
     """Extract clean readable text from uploaded .pdf, .docx, .txt, .md, .csv, or .json files."""
     ext = Path(filename).suffix.lower()
@@ -318,13 +497,211 @@ def extract_document_text(filename: str, raw_bytes: bytes, max_chars: int = 1600
         text = raw_bytes.decode("utf-8", errors="replace")
     else:
         raise ValueError(
-            f"Unsupported document type '{ext}'. Supported: .pdf, .docx, .txt, .md, .csv, .json"
+            f"Unsupported file type '{ext}'. Supported docs: .pdf, .docx, .txt, .md, .csv, .json | images: .png, .jpg, .jpeg, .webp, .gif"
         )
 
     cleaned = text.strip()
     if not cleaned:
         raise ValueError(f"No readable text found inside '{filename}'.")
     return cleaned[:max_chars]
+
+
+SAMPLE_TEMPLATE_DATA: dict[str, str] = {
+    "name": "Maya Chen",
+    "username": "maya.chen",
+    "email_address": "maya.chen@acme.io",
+    "commenter_name": "Arjun Mehta",
+    "invite_sender_name": "Bala Dev",
+    "invite_sender_organization_name": "NovaFlow",
+    "body": "Looks great! Let's include the updated Q1 API latency numbers before Thursday's sync.",
+    "timestamp": "Dec 21, 2026 at 11:45 AM IST",
+    "date": "Dec 21, 2026",
+    "due_date": "Dec 28, 2026",
+    "purchase_date": "Dec 21, 2026",
+    "expiration_date": "Dec 28, 2026",
+    "trial_start_date": "Dec 21, 2026",
+    "trial_end_date": "Jan 04, 2027",
+    "trial_length": "14",
+    "invoice_id": "INV-2026-104",
+    "receipt_id": "RCPT-2026-892",
+    "total": "$49.00",
+    "amount": "$49.00",
+    "description": "NovaFlow Pro Plan (Monthly)",
+    "value": "Active",
+    "credit_card_brand": "Visa",
+    "credit_card_last_four": "4242",
+    "operating_system": "macOS 15",
+    "browser_name": "Chrome 131",
+    "attachment_name": "Q1_Benchmarks_Summary.pdf",
+    "attachment_size": "248 KB",
+    "attachment_type": "PDF Document",
+    "attachment_url": "https://app.novaflow.io/files/Q1_Benchmarks_Summary.pdf",
+    "action_url": "https://app.novaflow.io/dashboard",
+    "login_url": "https://app.novaflow.io/login",
+    "billing_url": "https://app.novaflow.io/billing",
+    "invoice_url": "https://app.novaflow.io/invoices/INV-2026-104",
+    "export_url": "https://app.novaflow.io/export",
+    "close_account_url": "https://app.novaflow.io/account/close",
+    "trial_extension_url": "https://app.novaflow.io/billing/extend",
+    "feedback_url": "https://app.novaflow.io/feedback",
+    "notifications_url": "https://app.novaflow.io/settings/notifications",
+    "live_chat_url": "https://novaflow.io/chat",
+    "help_url": "https://docs.novaflow.io",
+    "support_url": "https://novaflow.io/support",
+    "support_email": "support@novaflow.io",
+    "something": "Pro Workspace",
+}
+
+
+def _render_sample_template(content: str, is_html: bool = False) -> str:
+    """Populate Mustache loops, variables, and bracket placeholders with realistic sample data."""
+    if not content:
+        return content
+
+    out = content
+
+    # Expand invoice/receipt line-item loops into 2 realistic sample rows
+    def _expand_line_items(m: re.Match[str]) -> str:
+        block = m.group(1)
+        items = [
+            ("NovaFlow Pro Plan (Monthly)", "$39.00"),
+            ("Extra Team Seat Pack (x2)", "$10.00"),
+        ]
+        rendered_rows: list[str] = []
+        for desc, amt in items:
+            row = re.sub(r"\{\{\s*description\s*\}\}", desc, block)
+            row = re.sub(r"\{\{\s*amount\s*\}\}", amt, row)
+            rendered_rows.append(row)
+        return "".join(rendered_rows)
+
+    out = re.sub(
+        r"\{\{#each\s+(?:invoice_details|receipt_details)\s*\}\}(.*?)\{\{/each\}\}",
+        _expand_line_items,
+        out,
+        flags=re.DOTALL,
+    )
+
+    # Strip remaining Mustache block tags ({{#attachment_details}}, {{#each . }}, {{/each}}, etc.)
+    out = re.sub(r"\{\{[#/][^}]+\}\}", "", out)
+
+    # Replace all {{variable}} placeholders (including whitespace variants)
+    def _replace_var(m: re.Match[str]) -> str:
+        key = m.group(1).strip()
+        return SAMPLE_TEMPLATE_DATA.get(key, key.replace("_", " ").title())
+
+    out = re.sub(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}", _replace_var, out)
+
+    # Replace human-readable bracket placeholders without touching <!--[if mso]>
+    bracket_replacements = {
+        "[Product Name]": "NovaFlow",
+        "[Company Name, LLC]": "NovaFlow Inc.",
+        "[Sender Name]": "Bala",
+        "[Credit Card Statement Name]": "NOVAFLOW*PRO",
+        "[email address]": "maya.chen@acme.io",
+        "1234 Street Rd.": "548 Market St.",
+        "Suite 1234": "San Francisco, CA",
+    }
+    for token, val in bracket_replacements.items():
+        out = out.replace(token, val)
+
+    if is_html:
+        # Keep iframe preview crisp light mode matching the BalaDev dashboard
+        out = out.replace("prefers-color-scheme: dark", "prefers-color-scheme: not all")
+        out = out.replace("light dark", "light")
+        out = out.replace("https://example.com", "https://novaflow.io")
+
+    return out
+
+
+def _extract_placeholders(text: str) -> list[str]:
+    mustache = re.findall(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}", text)
+    brackets = re.findall(r"\[([A-Za-z0-9 _./-]{2,35})\]", text)
+    seen: list[str] = []
+    for item in mustache + brackets:
+        if item not in seen and item.lower() not in {"if mso", "endif"}:
+            seen.append(item)
+    return seen
+
+
+def _default_subject_for_slug(slug: str) -> str:
+    titles = {
+        "welcome": "Welcome to NovaFlow!",
+        "invoice": "Your NovaFlow invoice (#INV-2026-104) is ready",
+        "receipt": "Your payment receipt from NovaFlow",
+        "dunning": "Action required: Payment issue for NovaFlow",
+        "trial-expiring": "Your NovaFlow trial is ending soon",
+        "trial-expired": "Your NovaFlow trial has expired",
+        "password-reset": "Reset your NovaFlow password",
+        "password-reset-help": "Need help resetting your NovaFlow password?",
+        "user-invitation": "You're invited to join NovaFlow",
+        "comment-notification": "New comment from Arjun Mehta on NovaFlow",
+        "example": "Update from NovaFlow",
+    }
+    return titles.get(slug, slug.replace("-", " ").title())
+
+
+def list_email_templates(style: str | None = None) -> list[dict[str, Any]]:
+    """List available HTML/text email templates from frontend/email_templates/templates-inlined."""
+    if not TEMPLATES_DIR.is_dir():
+        return []
+
+    templates: list[dict[str, Any]] = []
+    for style_dir in sorted(TEMPLATES_DIR.iterdir()):
+        if not style_dir.is_dir():
+            continue
+        cur_style = style_dir.name
+        if style and cur_style.lower() != style.strip().lower():
+            continue
+        for tpl_dir in sorted(style_dir.iterdir()):
+            if not tpl_dir.is_dir():
+                continue
+            html_path = tpl_dir / "content.html"
+            txt_path = tpl_dir / "content.txt"
+            if not html_path.exists():
+                continue
+            raw_txt = txt_path.read_text(encoding="utf-8", errors="replace") if txt_path.exists() else ""
+            raw_html = html_path.read_text(encoding="utf-8", errors="replace")
+            rendered_txt = _render_sample_template(raw_txt, is_html=False)
+            preview = " ".join(rendered_txt.split())[:180]
+            slug = tpl_dir.name
+            templates.append(
+                {
+                    "id": f"{cur_style}/{slug}",
+                    "style": cur_style,
+                    "slug": slug,
+                    "name": slug.replace("-", " ").title(),
+                    "subject_hint": _default_subject_for_slug(slug),
+                    "placeholders": _extract_placeholders(raw_txt or raw_html)[:14],
+                    "text_preview": preview,
+                }
+            )
+    return templates
+
+
+def get_email_template(template_id: str) -> dict[str, Any]:
+    """Return full sample-rendered HTML, plain text, and metadata for a template_id like 'basic/welcome'."""
+    parts = [p for p in template_id.strip().strip("/").split("/") if p]
+    if len(parts) != 2:
+        raise ValueError("template_id must be in the form '<style>/<slug>', e.g. 'basic/welcome'")
+    style, slug = parts
+    tpl_dir = (TEMPLATES_DIR / style / slug).resolve()
+    if not str(tpl_dir).startswith(str(TEMPLATES_DIR.resolve())) or not tpl_dir.is_dir():
+        raise FileNotFoundError(f"Template '{template_id}' not found")
+
+    html_path = tpl_dir / "content.html"
+    txt_path = tpl_dir / "content.txt"
+    raw_html = html_path.read_text(encoding="utf-8", errors="replace") if html_path.exists() else ""
+    raw_txt = txt_path.read_text(encoding="utf-8", errors="replace") if txt_path.exists() else ""
+    return {
+        "id": f"{style}/{slug}",
+        "style": style,
+        "slug": slug,
+        "name": slug.replace("-", " ").title(),
+        "subject_hint": _default_subject_for_slug(slug),
+        "placeholders": _extract_placeholders(raw_txt or raw_html),
+        "html": _render_sample_template(raw_html, is_html=True),
+        "text": _render_sample_template(raw_txt, is_html=False),
+    }
 
 
 # Groq / OpenAI-compatible function-calling schemas
@@ -473,6 +850,51 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_email_templates",
+            "description": "List available HTML email templates (styles: basic, basic-full, plain).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "style": {"type": "string", "description": "Optional style filter: basic, basic-full, plain"}
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_email_template",
+            "description": "Fetch the full HTML, text, and placeholders for a template ID such as 'basic/welcome'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "string", "description": "Template ID '<style>/<slug>', e.g. 'basic/welcome'"}
+                },
+                "required": ["template_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_existing_draft",
+            "description": "Edit/update an existing PENDING draft in SQLite (to_email, subject, and/or HTML/text body).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "draft_id": {"type": "integer"},
+                    "to_email": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "body": {"type": "string"},
+                },
+                "required": ["draft_id"],
+            },
+        },
+    },
 ]
 
 
@@ -515,6 +937,16 @@ def execute_tool(name: str, arguments_json: str) -> str:
                 query=a["query"],
                 skill_name=a.get("skill_name"),
                 top_k=int(a.get("top_k", 4)),
+            )
+        },
+        "list_email_templates": lambda a: {"templates": list_email_templates(style=a.get("style"))},
+        "get_email_template": lambda a: get_email_template(template_id=a["template_id"]),
+        "update_existing_draft": lambda a: {
+            "draft": update_draft(
+                draft_id=int(a["draft_id"]),
+                to_email=a.get("to_email"),
+                subject=a.get("subject"),
+                body=a.get("body"),
             )
         },
     }
