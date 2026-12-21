@@ -699,7 +699,7 @@ SAMPLE_TEMPLATE_DATA: dict[str, str] = {
     "username": "maya.chen",
     "email_address": "maya.chen@acme.io",
     "commenter_name": "Arjun Mehta",
-    "invite_sender_name": "Bala Dev",
+    "invite_sender_name": "Alex Morgan",
     "invite_sender_organization_name": "NovaFlow",
     "body": "Looks great! Let's include the updated Q1 API latency numbers before Thursday's sync.",
     "timestamp": "Dec 21, 2026 at 11:45 AM IST",
@@ -783,7 +783,7 @@ def _render_sample_template(content: str, is_html: bool = False) -> str:
     bracket_replacements = {
         "[Product Name]": "NovaFlow",
         "[Company Name, LLC]": "NovaFlow Inc.",
-        "[Sender Name]": "Bala",
+        "[Sender Name]": "Alex",
         "[Credit Card Statement Name]": "NOVAFLOW*PRO",
         "[email address]": "maya.chen@acme.io",
         "1234 Street Rd.": "548 Market St.",
@@ -793,7 +793,7 @@ def _render_sample_template(content: str, is_html: bool = False) -> str:
         out = out.replace(token, val)
 
     if is_html:
-        # Keep iframe preview crisp light mode matching the BalaDev dashboard
+        # Keep iframe preview crisp light mode matching the dashboard
         out = out.replace("prefers-color-scheme: dark", "prefers-color-scheme: not all")
         out = out.replace("light dark", "light")
         out = out.replace("https://example.com", "https://novaflow.io")

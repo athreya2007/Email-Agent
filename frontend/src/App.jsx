@@ -9,7 +9,7 @@ const PRESETS = {
       "Write a concise follow-up to Maya Chen at Linear (maya.chen@linear.app) regarding the Q1 API latency benchmarks we shared, and propose a 20-minute technical sync on Thursday afternoon.",
     to: "maya.chen@linear.app",
     subject: "Q1 API latency benchmarks + quick Thursday sync",
-    body: "<p>Hi Maya,</p><p>Following up on the Q1 API latency benchmarks we shared earlier this week. Our p99 response time dropped from <strong>184ms to 62ms</strong> after moving the ingestion queue to async batching.</p><p>Would you be open to a 20-minute sync this Thursday afternoon to walk through the trace data and confirm next steps for the rollout?</p><p>Best,<br>Bala</p>",
+    body: "<p>Hi Maya,</p><p>Following up on the Q1 API latency benchmarks we shared earlier this week. Our p99 response time dropped from <strong>184ms to 62ms</strong> after moving the ingestion queue to async batching.</p><p>Would you be open to a 20-minute sync this Thursday afternoon to walk through the trace data and confirm next steps for the rollout?</p><p>Best,<br>Alex</p>",
   },
   outreach: {
     label: "Cold Outreach",
@@ -18,16 +18,16 @@ const PRESETS = {
       "Draft a short cold outreach email to Samira Patel at Vercel (samira.patel@vercel.com) introducing our autonomous incident triage agent and asking for 15 minutes next week.",
     to: "samira.patel@vercel.com",
     subject: "Cutting incident triage time by 60% for distributed teams",
-    body: "<p>Hi Samira,</p><p>I noticed your team has been scaling edge observability across multi-region deployments. We built an autonomous incident triage agent that correlates deploy diffs with p95 spikes in under 30 seconds.</p><p>Would you have 15 minutes next Tuesday to see how it handles a live failure replay?</p><p>Best,<br>Bala</p>",
+    body: "<p>Hi Samira,</p><p>I noticed your team has been scaling edge observability across multi-region deployments. We built an autonomous incident triage agent that correlates deploy diffs with p95 spikes in under 30 seconds.</p><p>Would you have 15 minutes next Tuesday to see how it handles a live failure replay?</p><p>Best,<br>Alex</p>",
   },
   update: {
     label: "Release Update",
     description: "Structured engineering changelog announcement for beta users.",
     prompt:
-      "Write a product release update to our beta engineering users (beta-engineers@baladev.me) announcing webhook retry policies and improved Redis stream durability.",
-    to: "beta-engineers@baladev.me",
+      "Write a product release update to our beta engineering users (beta-engineers@novaflow.io) announcing webhook retry policies and improved Redis stream durability.",
+    to: "beta-engineers@novaflow.io",
     subject: "Release v2.4: Deterministic webhook retries & Redis durability",
-    body: "<p>Hey everyone,</p><p>We just shipped <strong>v2.4</strong> with two reliability upgrades requested by teams running high-throughput pipelines:</p><ul><li>Exponential backoff with idempotency keys for all webhook deliveries</li><li>Zero-loss Redis stream checkpointing during worker restarts</li></ul><p>Reply directly if you want early access to the new telemetry dashboard.</p><p>Cheers,<br>Bala</p>",
+    body: "<p>Hey everyone,</p><p>We just shipped <strong>v2.4</strong> with two reliability upgrades requested by teams running high-throughput pipelines:</p><ul><li>Exponential backoff with idempotency keys for all webhook deliveries</li><li>Zero-loss Redis stream checkpointing during worker restarts</li></ul><p>Reply directly if you want early access to the new telemetry dashboard.</p><p>Cheers,<br>Alex</p>",
   },
 };
 
@@ -776,7 +776,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col">
-      {/* Floating Pill Navigation (baladev.me style) */}
+      {/* Floating Pill Navigation */}
       <header className="pt-gutter-lg px-page-margin flex justify-center">
         <nav
           aria-label="Primary navigation"
