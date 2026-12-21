@@ -93,6 +93,11 @@ export default function App() {
   const [prompt, setPrompt] = useState("");
   const [selectedTone, setSelectedTone] = useState("Direct");
   const [emailTo, setEmailTo] = useState("");
+  const [recipients, setRecipients] = useState([]);
+  const [bulkMode, setBulkMode] = useState("individual"); // "individual" | "group"
+  const [showBulkPaste, setShowBulkPaste] = useState(false);
+  const [bulkPasteText, setBulkPasteText] = useState("");
+  const bulkFileInputRef = useRef(null);
   const [emailCc, setEmailCc] = useState("");
   const [emailBcc, setEmailBcc] = useState("");
   const [showCc, setShowCc] = useState(false);
@@ -143,6 +148,92 @@ export default function App() {
   const [sentDrafts, setSentDrafts] = useState([]);
 
   const editorRef = useRef(null);
+
+  function parseEmailTokens(raw) {
+    if (!raw) return [];
+    const tokens = String(raw)
+      .split(/[\s,;<>()]+/)
+      .map((t) => t.trim())
+      .filter((t) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t));
+    const seen = new Set();
+    const out = [];
+    for (const email of tokens) {
+      const lower = email.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        out.push(email);
+      }
+    }
+    return out;
+  }
+
+  function mergeRecipientLists(existing, incoming) {
+    const seen = new Set(existing.map((e) => e.toLowerCase()));
+    const next = [...existing];
+    for (const item of incoming) {
+      const key = item.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        next.push(item);
+      }
+    }
+    return next;
+  }
+
+  function addRecipientsFromText(rawText, clearInput = true) {
+    const parsed = parseEmailTokens(rawText);
+    if (parsed.length === 0) {
+      if (String(rawText || "").trim()) {
+        setBanner({ type: "error", text: "Enter a valid email address (e.g. name@company.com)." });
+      }
+      return 0;
+    }
+    setRecipients((prev) => mergeRecipientLists(prev, parsed));
+    if (clearInput) setEmailTo("");
+    setBanner(null);
+    return parsed.length;
+  }
+
+  function removeRecipient(addr) {
+    setRecipients((prev) => prev.filter((item) => item.toLowerCase() !== addr.toLowerCase()));
+  }
+
+  function getAllRecipients() {
+    return mergeRecipientLists(recipients, parseEmailTokens(emailTo));
+  }
+
+  function applyRecipientString(raw) {
+    const parsed = parseEmailTokens(raw || "");
+    if (parsed.length > 1) {
+      setRecipients(parsed);
+      setEmailTo("");
+    } else if (parsed.length === 1) {
+      setRecipients([]);
+      setEmailTo(parsed[0]);
+    } else {
+      setRecipients([]);
+      setEmailTo(raw || "");
+    }
+  }
+
+  async function handleUploadBulkList(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const added = addRecipientsFromText(text, false);
+      if (added > 0) {
+        setBanner({ type: "success", text: `Added ${added} recipient(s) from ${file.name}` });
+        setShowBulkPaste(false);
+        setBulkPasteText("");
+      } else {
+        setBanner({ type: "error", text: `No valid email addresses found in ${file.name}` });
+      }
+    } catch (err) {
+      setBanner({ type: "error", text: err.message || "Failed to read email list file." });
+    } finally {
+      if (bulkFileInputRef.current) bulkFileInputRef.current.value = "";
+    }
+  }
 
   function syncWordCount() {
     const text = (editorRef.current?.innerText || "").trim();
@@ -452,7 +543,7 @@ export default function App() {
           doc_name: attachedDoc?.filename || null,
         }),
       });
-      if (res.to_email) setEmailTo(res.to_email);
+      if (res.to_email) applyRecipientString(res.to_email);
       if (res.subject) setEmailSubject(res.subject);
       setCurrentDraftId(res.draft_id || null);
       applyBodyContent(res.html_body || "<p></p>");
@@ -494,7 +585,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({
           instruction: trimmed,
-          to_email: emailTo,
+          to_email: getAllRecipients().join(", "),
           subject: emailSubject,
           html_body: currentHtml,
           tone: selectedTone,
@@ -503,7 +594,7 @@ export default function App() {
           draft_id: currentDraftId,
         }),
       });
-      if (res.to_email) setEmailTo(res.to_email);
+      if (res.to_email) applyRecipientString(res.to_email);
       if (res.subject) setEmailSubject(res.subject);
       if (res.draft_id) setCurrentDraftId(res.draft_id);
       if (res.html_body) applyBodyContent(res.html_body);
@@ -553,7 +644,9 @@ export default function App() {
   async function handleSaveAsDraft() {
     const html = getCurrentHtmlBody();
     const plain = getCurrentPlainBody();
-    if (!emailTo.trim() && !emailSubject.trim() && !plain) {
+    const allTo = getAllRecipients();
+    const toString = allTo.join(", ") || emailTo.trim();
+    if (!toString && !emailSubject.trim() && !plain) {
       setBanner({ type: "error", text: "Write something before saving as a draft." });
       return;
     }
@@ -566,7 +659,7 @@ export default function App() {
         const res = await apiFetch(`/api/drafts/${currentDraftId}`, {
           method: "PATCH",
           body: JSON.stringify({
-            to_email: emailTo.trim() || "recipient@example.com",
+            to_email: toString || "recipient@example.com",
             subject: emailSubject.trim() || "(No Subject)",
             body: html,
           }),
@@ -576,7 +669,7 @@ export default function App() {
         const res = await apiFetch("/api/drafts", {
           method: "POST",
           body: JSON.stringify({
-            to_email: emailTo.trim() || "recipient@example.com",
+            to_email: toString || "recipient@example.com",
             subject: emailSubject.trim() || "(No Subject)",
             body: html,
           }),
@@ -628,9 +721,9 @@ export default function App() {
   }
 
   async function handleSendEmail() {
-    const recipient = emailTo.trim();
-    if (!recipient) {
-      setBanner({ type: "error", text: "Please enter a recipient email address." });
+    const allRecipients = getAllRecipients();
+    if (allRecipients.length === 0) {
+      setBanner({ type: "error", text: "Please enter at least one valid recipient email address." });
       return;
     }
     const html = getCurrentHtmlBody();
@@ -638,28 +731,56 @@ export default function App() {
     setIsSending(true);
     setBanner(null);
 
+    const serializedAttachments = emailAttachments.map((a) => ({
+      filename: a.filename,
+      content_type: a.content_type,
+      data_b64: a.data_b64,
+    }));
+
     try {
-      await apiFetch("/api/send", {
-        method: "POST",
-        body: JSON.stringify({
-          to_email: recipient,
-          cc: showCc && emailCc.trim() ? emailCc.trim() : null,
-          bcc: showBcc && emailBcc.trim() ? emailBcc.trim() : null,
-          subject: emailSubject.trim() || "(No Subject)",
-          html_body: html,
-          plain_body: plain,
-          draft_id: currentDraftId,
-          attachments: emailAttachments.map((a) => ({
-            filename: a.filename,
-            content_type: a.content_type,
-            data_b64: a.data_b64,
-          })),
-        }),
-      });
-      setDraftStatus("Sent");
-      setBanner({ type: "success", text: `Email sent to ${recipient}` });
+      if (allRecipients.length > 1) {
+        const res = await apiFetch("/api/send-bulk", {
+          method: "POST",
+          body: JSON.stringify({
+            recipients: allRecipients,
+            cc: showCc && emailCc.trim() ? emailCc.trim() : null,
+            bcc: showBcc && emailBcc.trim() ? emailBcc.trim() : null,
+            subject: emailSubject.trim() || "(No Subject)",
+            html_body: html,
+            plain_body: plain,
+            draft_id: currentDraftId,
+            mode: bulkMode,
+            attachments: serializedAttachments,
+          }),
+        });
+        setDraftStatus(res.failed_count ? `Sent ${res.sent_count}/${allRecipients.length}` : "Sent Bulk");
+        setBanner({
+          type: res.failed_count ? "error" : "success",
+          text: res.failed_count
+            ? `Sent to ${res.sent_count} recipient(s), failed for ${res.failed_count}: ${res.failed.map((f) => f.email).join(", ")}`
+            : `Bulk email sent to ${res.sent_count} recipients (${bulkMode === "individual" ? "individually" : "group"})`,
+        });
+      } else {
+        await apiFetch("/api/send", {
+          method: "POST",
+          body: JSON.stringify({
+            to_email: allRecipients[0],
+            cc: showCc && emailCc.trim() ? emailCc.trim() : null,
+            bcc: showBcc && emailBcc.trim() ? emailBcc.trim() : null,
+            subject: emailSubject.trim() || "(No Subject)",
+            html_body: html,
+            plain_body: plain,
+            draft_id: currentDraftId,
+            attachments: serializedAttachments,
+          }),
+        });
+        setDraftStatus("Sent");
+        setBanner({ type: "success", text: `Email sent to ${allRecipients[0]}` });
+      }
       setCurrentDraftId(null);
       setEmailAttachments([]);
+      setRecipients([]);
+      setEmailTo("");
       await refreshData();
     } catch (err) {
       const msg = err.message || "Failed to send email.";
@@ -685,6 +806,7 @@ export default function App() {
       setCurrentDraftId(null);
       setTemplateHtml(null);
       setEmailAttachments([]);
+      setRecipients([]);
       setEmailTo("");
       setEmailCc("");
       setEmailBcc("");
@@ -700,6 +822,9 @@ export default function App() {
     setAttachedDoc(null);
     setTemplateHtml(null);
     setEmailAttachments([]);
+    setRecipients([]);
+    setShowBulkPaste(false);
+    setBulkPasteText("");
     setEmailTo("");
     setEmailCc("");
     setEmailBcc("");
@@ -714,7 +839,7 @@ export default function App() {
 
   function openDraftInCompose(d) {
     setActiveNav("compose");
-    setEmailTo(d.to_email || "");
+    applyRecipientString(d.to_email || "");
     setEmailSubject(d.subject || "");
     setCurrentDraftId(d.id);
     setEditorVisible(true);
@@ -1229,23 +1354,96 @@ export default function App() {
                   <>
                     {/* Borderless Hairline To & Subject Rows */}
                     <div className="px-gutter-lg flex flex-col">
-                      <div className="flex items-center gap-gutter-sm border-b border-surface-container-high py-2">
+                      <div className="flex flex-wrap items-center gap-gutter-xs border-b border-surface-container-high py-2">
                         <label
                           htmlFor="email-to"
-                          className="font-label text-label-lg text-on-surface-variant shrink-0"
+                          className="font-label text-label-lg text-on-surface-variant shrink-0 mr-1"
                         >
                           To
                         </label>
+
+                        {recipients.map((addr) => (
+                          <span
+                            key={addr}
+                            className="inline-flex items-center gap-1 rounded-full bg-accent-container text-on-accent-container border border-outline-variant px-2.5 py-0.5 font-label text-label-md"
+                          >
+                            <span>{addr}</span>
+                            <button
+                              type="button"
+                              onClick={() => removeRecipient(addr)}
+                              aria-label={`Remove ${addr}`}
+                              className="inline-flex items-center justify-center rounded-full hover:bg-surface-container-lowest w-4 h-4 cursor-pointer"
+                            >
+                              <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                                close
+                              </span>
+                            </button>
+                          </span>
+                        ))}
+
                         <input
                           id="email-to"
-                          type="email"
+                          type="text"
                           value={emailTo}
                           onChange={(e) => setEmailTo(e.target.value)}
-                          placeholder="recipient@company.com"
+                          onKeyDown={(e) => {
+                            if (["Enter", ",", "Tab"].includes(e.key) && emailTo.trim()) {
+                              e.preventDefault();
+                              addRecipientsFromText(emailTo);
+                            } else if (e.key === "Backspace" && !emailTo && recipients.length > 0) {
+                              setRecipients((prev) => prev.slice(0, -1));
+                            }
+                          }}
+                          onPaste={(e) => {
+                            const text = e.clipboardData?.getData("text") || "";
+                            if (/[\s,;\n]/.test(text.trim())) {
+                              const parsed = parseEmailTokens(text);
+                              if (parsed.length > 0) {
+                                e.preventDefault();
+                                setRecipients((prev) => mergeRecipientLists(prev, parsed));
+                              }
+                            }
+                          }}
+                          placeholder={
+                            recipients.length > 0
+                              ? "Add another email..."
+                              : "recipient@company.com (press Enter or Add)"
+                          }
                           inputMode="email"
-                          className="w-full border-0 bg-transparent px-1 py-1 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:ring-0 focus:outline-none"
+                          className="flex-1 min-w-[180px] border-0 bg-transparent px-1 py-1 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:ring-0 focus:outline-none"
                         />
-                        <div className="flex items-center gap-gutter-sm shrink-0">
+
+                        <div className="flex items-center gap-gutter-xs shrink-0 ml-auto">
+                          <button
+                            type="button"
+                            onClick={() => addRecipientsFromText(emailTo)}
+                            title="Add recipient to list"
+                            className="inline-flex items-center gap-0.5 rounded-full bg-secondary text-on-secondary border border-outline-variant px-2.5 py-1 font-label text-label-md hover:bg-surface-container-high cursor-pointer"
+                          >
+                            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                              add
+                            </span>
+                            <span>Add</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setShowBulkPaste((v) => !v)}
+                            title="Paste multiple emails or upload CSV"
+                            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-label text-label-md cursor-pointer ${
+                              showBulkPaste
+                                ? "bg-accent-container text-on-accent-container border-accent"
+                                : "bg-surface-container text-on-surface-variant border-outline-variant hover:text-on-surface"
+                            }`}
+                          >
+                            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                              group_add
+                            </span>
+                            <span>Bulk{recipients.length > 0 ? ` (${recipients.length})` : ""}</span>
+                          </button>
+
+                          <span className="w-px h-4 bg-outline-variant mx-0.5" aria-hidden="true" />
+
                           <button
                             type="button"
                             onClick={() => setShowCc((v) => !v)}
@@ -1262,6 +1460,98 @@ export default function App() {
                           </button>
                         </div>
                       </div>
+
+                      {showBulkPaste && (
+                        <div className="border-b border-surface-container-high py-3 flex flex-col gap-gutter-sm bg-surface-container-low -mx-gutter-lg px-gutter-lg">
+                          <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+                            <span className="font-label text-label-md text-on-surface">
+                              Paste multiple emails (comma, space, or newline separated) or import a CSV/TXT file
+                            </span>
+                            <div className="flex items-center gap-gutter-xs">
+                              <input
+                                ref={bulkFileInputRef}
+                                type="file"
+                                accept=".csv,.txt"
+                                hidden
+                                onChange={(e) => handleUploadBulkList(e.target.files?.[0])}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => bulkFileInputRef.current?.click()}
+                                className="inline-flex items-center gap-1 rounded-full bg-surface-container-lowest border border-outline-variant px-2.5 py-1 font-label text-label-md text-on-surface hover:bg-surface-container cursor-pointer"
+                              >
+                                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                                  upload_file
+                                </span>
+                                <span>Import CSV/TXT</span>
+                              </button>
+                              {recipients.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setRecipients([])}
+                                  className="font-label text-label-md text-error hover:underline px-2 cursor-pointer"
+                                >
+                                  Clear all
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex flex-col sm:flex-row gap-gutter-sm">
+                            <textarea
+                              rows={2}
+                              value={bulkPasteText}
+                              onChange={(e) => setBulkPasteText(e.target.value)}
+                              placeholder="alice@company.com, bob@company.com&#10;carol@company.com"
+                              className="flex-1 rounded DEFAULT border border-outline-variant bg-surface-container-lowest px-3 py-2 font-body text-body-md text-on-surface placeholder:text-on-surface-variant focus:border-accent focus:outline-none resize-y"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const added = addRecipientsFromText(bulkPasteText, false);
+                                if (added > 0) {
+                                  setBulkPasteText("");
+                                  setShowBulkPaste(false);
+                                }
+                              }}
+                              className="self-end sm:self-stretch rounded-full bg-primary text-on-primary px-gutter-md py-2 font-label text-label-md hover:opacity-90 cursor-pointer shrink-0"
+                            >
+                              Add Recipients
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {getAllRecipients().length > 1 && (
+                        <div className="border-b border-surface-container-high py-2 flex flex-wrap items-center justify-between gap-gutter-sm">
+                          <span className="font-label text-label-md text-on-accent-container">
+                            Bulk send mode ({getAllRecipients().length} recipients):
+                          </span>
+                          <div className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container p-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setBulkMode("individual")}
+                              className={`px-3 py-0.5 rounded-full font-label text-label-md cursor-pointer ${
+                                bulkMode === "individual"
+                                  ? "bg-surface-container-lowest text-on-surface shadow-sm"
+                                  : "text-on-surface-variant"
+                              }`}
+                            >
+                              Send individually
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBulkMode("group")}
+                              className={`px-3 py-0.5 rounded-full font-label text-label-md cursor-pointer ${
+                                bulkMode === "group"
+                                  ? "bg-surface-container-lowest text-on-surface shadow-sm"
+                                  : "text-on-surface-variant"
+                              }`}
+                            >
+                              One group email
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       {showCc && (
                         <div className="flex items-center gap-gutter-sm border-b border-surface-container-high py-2">
@@ -1543,7 +1833,13 @@ export default function App() {
                           <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
                             send
                           </span>
-                          <span>{isSending ? "Sending..." : "Send Email"}</span>
+                          <span>
+                            {isSending
+                              ? "Sending..."
+                              : getAllRecipients().length > 1
+                                ? `Send Bulk (${getAllRecipients().length})`
+                                : "Send Email"}
+                          </span>
                         </button>
 
                         <button

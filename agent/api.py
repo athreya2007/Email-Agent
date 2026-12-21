@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 from contextlib import asynccontextmanager
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
 
@@ -192,6 +193,18 @@ class SendComposedRequest(BaseModel):
     html_body: str = ""
     plain_body: str = ""
     draft_id: int | None = None
+    attachments: list[AttachmentItem] = Field(default_factory=list)
+
+
+class SendBulkRequest(BaseModel):
+    recipients: list[str] = Field(..., min_length=1)
+    cc: str | None = None
+    bcc: str | None = None
+    subject: str = ""
+    html_body: str = ""
+    plain_body: str = ""
+    draft_id: int | None = None
+    mode: str = "individual"
     attachments: list[AttachmentItem] = Field(default_factory=list)
 
 
@@ -578,6 +591,47 @@ def edit_draft_with_agent(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+def _persist_sent_draft(
+    user_id: str,
+    to_email: str,
+    subject: str,
+    saved_body: str,
+    draft_id: int | None,
+) -> dict[str, Any] | None:
+    if draft_id and get_draft(draft_id, user_id=user_id):
+        update_draft(
+            draft_id,
+            to_email=to_email,
+            subject=subject,
+            body=saved_body,
+            user_id=user_id,
+        )
+        return update_draft_status(draft_id, "SENT", user_id=user_id)
+    created = create_draft(
+        to_email=to_email,
+        subject=subject or "(No Subject)",
+        body=saved_body,
+        user_id=user_id,
+    )
+    return update_draft_status(created["id"], "SENT", user_id=user_id)
+
+
+def _parse_unique_recipients(raw_list: list[str]) -> list[str]:
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in raw_list:
+        for part in str(raw).replace(";", ",").replace("\n", ",").split(","):
+            _, parsed = parseaddr(part.strip())
+            addr = (parsed or part).strip()
+            if not addr or "@" not in addr or "." not in addr.split("@", 1)[-1]:
+                continue
+            key = addr.lower()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(addr)
+    return cleaned
+
+
 @app.post("/api/send")
 def send_composed_endpoint(
     req: SendComposedRequest,
@@ -605,25 +659,97 @@ def send_composed_endpoint(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     saved_body = req.html_body or req.plain_body
-    if req.draft_id and get_draft(req.draft_id, user_id=user["id"]):
-        update_draft(
-            req.draft_id,
-            subject=req.subject,
-            body=saved_body,
-            user_id=user["id"],
-        )
-        draft = update_draft_status(req.draft_id, "SENT", user_id=user["id"])
-    else:
-        created = create_draft(
-            to_email=req.to_email,
-            subject=req.subject or "(No Subject)",
-            body=saved_body,
-            user_id=user["id"],
-        )
-        draft = update_draft_status(created["id"], "SENT", user_id=user["id"])
-
+    draft = _persist_sent_draft(
+        user_id=user["id"],
+        to_email=req.to_email,
+        subject=req.subject or "(No Subject)",
+        saved_body=saved_body,
+        draft_id=req.draft_id,
+    )
     log_action("SEND_EMAIL", f"Sent to {req.to_email} via {smtp_res.get('provider', 'smtp')}")
     return {"status": "SENT", "smtp": smtp_res, "draft": draft}
+
+
+@app.post("/api/send-bulk")
+def send_bulk_endpoint(
+    req: SendBulkRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
+    sender_record = get_gmail_sender_record(request)
+    if sender_record and not sender_record.get("has_gmail_send"):
+        raise HTTPException(
+            status_code=403,
+            detail="Gmail send permission was not granted. Click 'Give Access' and check 'Send email on your behalf' on Google's consent screen.",
+        )
+
+    clean_recipients = _parse_unique_recipients(req.recipients)
+    if not clean_recipients:
+        raise HTTPException(status_code=400, detail="Enter at least one valid recipient email address.")
+    if len(clean_recipients) > 100:
+        raise HTTPException(status_code=400, detail="Maximum 100 recipients allowed per bulk send batch.")
+
+    subj = req.subject or "(No Subject)"
+    atts = [a.model_dump() for a in req.attachments] if req.attachments else None
+    mode = (req.mode or "individual").strip().lower()
+    sent_to: list[str] = []
+    failed: list[dict[str, str]] = []
+
+    if mode == "group":
+        joined = ", ".join(clean_recipients)
+        try:
+            send_email_for_user(
+                user_record=sender_record,
+                to_email=joined,
+                subject=subj,
+                body=req.plain_body,
+                cc=req.cc,
+                bcc=req.bcc,
+                html_body=req.html_body or None,
+                attachments=atts,
+            )
+            sent_to = clean_recipients
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        for addr in clean_recipients:
+            try:
+                send_email_for_user(
+                    user_record=sender_record,
+                    to_email=addr,
+                    subject=subj,
+                    body=req.plain_body,
+                    cc=req.cc,
+                    bcc=req.bcc,
+                    html_body=req.html_body or None,
+                    attachments=atts,
+                )
+                sent_to.append(addr)
+            except Exception as exc:
+                failed.append({"email": addr, "error": str(exc)})
+
+    if not sent_to:
+        first_err = failed[0]["error"] if failed else "Failed to send bulk emails."
+        raise HTTPException(status_code=400, detail=first_err)
+
+    saved_body = req.html_body or req.plain_body
+    draft = _persist_sent_draft(
+        user_id=user["id"],
+        to_email=", ".join(sent_to),
+        subject=subj,
+        saved_body=saved_body,
+        draft_id=req.draft_id,
+    )
+    status_label = "SENT" if not failed else "PARTIAL"
+    log_action("SEND_BULK", f"Bulk sent ({mode}) to {len(sent_to)} recipient(s), {len(failed)} failed")
+    return {
+        "status": status_label,
+        "sent_count": len(sent_to),
+        "failed_count": len(failed),
+        "sent_to": sent_to,
+        "failed": failed,
+        "draft": draft,
+    }
 
 
 @app.post("/api/chat")
