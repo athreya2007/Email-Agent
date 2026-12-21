@@ -55,12 +55,17 @@ const server = http.createServer(async (req, res) => {
         headers,
       });
 
+      const scopes = Array.isArray(tokenRes?.scopes) ? tokenRes.scopes : [];
+      const hasGmailSend = scopes.includes("https://www.googleapis.com/auth/gmail.send");
+
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           user: session.user,
           access_token: tokenRes?.accessToken || "",
           access_token_expires_at: tokenRes?.accessTokenExpiresAt || null,
+          scopes,
+          has_gmail_send: hasGmailSend,
         }),
       );
     } catch (err) {

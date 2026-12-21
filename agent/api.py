@@ -266,6 +266,18 @@ async def proxy_better_auth(path: str, request: Request) -> Response:
     return resp
 
 
+@app.get("/api/gmail-status")
+def gmail_status(
+    request: Request,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
+    sender_record = get_gmail_sender_record(request)
+    return {
+        "email": user.get("email"),
+        "has_gmail_send": bool(sender_record and sender_record.get("has_gmail_send")),
+    }
+
+
 @app.get("/api/skills")
 def get_skills(
     q: str | None = None,
@@ -379,6 +391,11 @@ def send_draft(
     user: dict[str, Any] = Depends(require_current_user),
 ) -> dict[str, Any]:
     sender_record = get_gmail_sender_record(request)
+    if sender_record and not sender_record.get("has_gmail_send"):
+        raise HTTPException(
+            status_code=403,
+            detail="Gmail send permission was not granted. Click 'Grant Gmail Send Permission' above and check 'Send email on your behalf' on Google's consent screen.",
+        )
     try:
         res = send_approved_draft(draft_id, user_id=user["id"], user_record=sender_record)
     except Exception as exc:
@@ -568,6 +585,11 @@ def send_composed_endpoint(
     user: dict[str, Any] = Depends(require_current_user),
 ) -> dict[str, Any]:
     sender_record = get_gmail_sender_record(request)
+    if sender_record and not sender_record.get("has_gmail_send"):
+        raise HTTPException(
+            status_code=403,
+            detail="Gmail send permission was not granted. Click 'Grant Gmail Send Permission' above and check 'Send email on your behalf' on Google's consent screen.",
+        )
     try:
         smtp_res = send_email_for_user(
             user_record=sender_record,

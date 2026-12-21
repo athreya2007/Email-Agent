@@ -115,9 +115,15 @@ def get_gmail_sender_record(request: Request) -> dict[str, Any] | None:
     access_token = (payload.get("access_token") or "").strip()
     if not user.get("email") or not access_token:
         return None
+    scopes = payload.get("scopes") or []
     return {
         "id": user.get("id"),
         "email": user.get("email"),
         "access_token": access_token,
         "token_expiry": payload.get("access_token_expires_at"),
+        "scopes": scopes,
+        "has_gmail_send": bool(
+            payload.get("has_gmail_send")
+            or "https://www.googleapis.com/auth/gmail.send" in scopes
+        ),
     }

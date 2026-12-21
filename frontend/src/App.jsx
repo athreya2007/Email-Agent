@@ -87,6 +87,7 @@ export default function App() {
 
   const [activeNav, setActiveNav] = useState("compose");
   const [health, setHealth] = useState(null);
+  const [hasGmailSend, setHasGmailSend] = useState(true);
 
   // Prompt & Compose state (empty by default)
   const [prompt, setPrompt] = useState("");
@@ -187,13 +188,15 @@ export default function App() {
 
   async function refreshData() {
     try {
-      const [h, pend, sent, tpls] = await Promise.all([
+      const [h, pend, sent, tpls, gs] = await Promise.all([
         apiFetch("/api/health"),
         apiFetch("/api/drafts?status=PENDING"),
         apiFetch("/api/drafts?status=SENT"),
         apiFetch("/api/templates"),
+        apiFetch("/api/gmail-status").catch(() => ({ has_gmail_send: true })),
       ]);
       setHealth(h);
+      setHasGmailSend(gs?.has_gmail_send !== false);
       setPendingDrafts(pend.drafts || []);
       setSentDrafts(sent.drafts || []);
       const list = tpls.templates || [];
@@ -870,6 +873,30 @@ export default function App() {
             </button>
           </div>
         </section>
+
+        {/* Missing Gmail Send Scope Banner */}
+        {!hasGmailSend && (
+          <div
+            role="alert"
+            className="rounded-md border border-error/40 bg-error/10 px-gutter-lg py-gutter-md flex flex-wrap items-center justify-between gap-gutter-md text-error"
+          >
+            <div className="flex items-center gap-gutter-sm">
+              <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                warning
+              </span>
+              <span className="font-label text-label-lg">
+                Gmail send permission wasn&apos;t granted during sign-in. Re-authorize and check &ldquo;Send email on your behalf&rdquo; on Google&apos;s screen.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleSignInWithGmail}
+              className="rounded-full bg-primary text-on-primary px-gutter-md py-1.5 font-label text-label-md hover:opacity-90 cursor-pointer"
+            >
+              Grant Gmail Send Permission
+            </button>
+          </div>
+        )}
 
         {/* Sent / Error Banner */}
         {banner && (
