@@ -133,7 +133,6 @@ def cmd_chat(initial_prompt: str | None) -> None:
 
 def main() -> None:
     load_env_config()
-    init_db()
 
     parser = argparse.ArgumentParser(description="Autonomous Python Email Agent (Groq + SQLite + IMAP/SMTP)")
     sub = parser.add_subparsers(dest="command", required=False)
@@ -162,6 +161,8 @@ def main() -> None:
     p_serve.add_argument("--reload", action="store_true")
 
     args = parser.parse_args()
+    if args.command != "serve":
+        init_db()
     if args.command == "poll":
         cmd_poll(args.limit, args.demo)
     elif args.command == "inbox":

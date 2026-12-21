@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -85,10 +87,28 @@ DEMO_EMAILS: list[dict[str, Any]] = [
 ]
 
 load_env_config()
-init_db()
-SKILLS_INDEX_INFO = ensure_skills_indexed()
+SKILLS_INDEX_INFO: dict[str, Any] = {"indexed": False, "warming": True}
 
-app = FastAPI(title="Auto Email Agent API", version="1.0.0")
+
+def _warmup_services() -> None:
+    global SKILLS_INDEX_INFO
+    try:
+        init_db()
+    except Exception:
+        pass
+    try:
+        SKILLS_INDEX_INFO = ensure_skills_indexed()
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    threading.Thread(target=_warmup_services, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="Auto Email Agent API", version="1.0.0", lifespan=lifespan)
 
 _extra_cors = [o.strip() for o in (os.getenv("CORS_ORIGINS") or "").split(",") if o.strip()]
 app.add_middleware(
