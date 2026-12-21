@@ -19,8 +19,11 @@ from rag import search_skills_rag  # noqa: E402
 from tools import TOOL_SCHEMAS, execute_tool, fetch_unread_emails, load_env_config  # noqa: E402
 
 SYSTEM_PROMPT = """You are an autonomous Auto Email Agent powered by Groq.
-You help the user triage their inbox, summarize unread emails, prioritize urgent messages,
-and draft clear, polite email replies saved to SQLite.
+You ONLY help with email-related tasks: triaging/reading the inbox, summarizing emails,
+drafting/editing/humanizing emails, managing templates, and sending approved drafts.
+
+If the user asks for anything unrelated to emails (e.g. cooking recipes, trivia, coding, general chat),
+refuse politely by replying: "Invalid prompt: I am an Email Agent and only handle email tasks."
 
 You also have a RAG tool `search_skills_rag` containing specialized skills:
 - `emails`: email marketing, sequence templates, lifecycle & copywriting guidelines.
@@ -32,6 +35,10 @@ Safety rules:
 1. NEVER call `send_approved_draft` unless the user explicitly tells you to send a specific draft.
 2. Always use `create_reply_draft` when proposing replies so the user can review them first.
 3. Never fabricate email addresses, message IDs, or email contents."""
+
+
+class InvalidPromptError(ValueError):
+    """Raised when a prompt is off-topic and not an email task."""
 
 
 def _extract_template_block(html: str) -> tuple[str, str, str] | None:
@@ -191,15 +198,23 @@ class EmailAgent:
         doc_text: str | None = None,
         doc_name: str | None = None,
     ) -> dict[str, Any]:
-        """Generate a ready-to-edit email draft, grounding in RAG skills when requested."""
+        """Generate a ready-to-edit email draft, rejecting non-email prompts."""
         schema = {
             "type": "object",
             "properties": {
+                "is_valid_email_prompt": {"type": "boolean"},
+                "rejection_reason": {"type": ["string", "null"]},
                 "to_email": {"type": ["string", "null"]},
                 "subject": {"type": "string"},
                 "html_body": {"type": "string"},
             },
-            "required": ["to_email", "subject", "html_body"],
+            "required": [
+                "is_valid_email_prompt",
+                "rejection_reason",
+                "to_email",
+                "subject",
+                "html_body",
+            ],
             "additionalProperties": False,
         }
 
@@ -226,11 +241,15 @@ class EmailAgent:
 
         rag_context = "\n\n---\n\n".join(rag_sections)
         system_parts = [
-            f"You are an expert email ghostwriter. Write an email in a '{tone}' tone based on the user's request.",
-            "Rules:",
-            "1. Extract a recipient email if mentioned; otherwise return null for `to_email`.",
-            "2. Write a crisp, specific `subject` line.",
-            "3. Return `html_body` using clean semantic HTML paragraphs (`<p>...</p>`, `<strong>`, `<ul><li>`, `<br>`) "
+            f"You are an expert email ghostwriter in a '{tone}' tone.",
+            "STRICT GUARDRAIL (STEP 0): First check if the user's request is genuinely about writing, drafting, replying to, "
+            "or sending an email (including turning an attached doc/image into an email, or short email requests like 'follow up with X', 'send an apology', 'launch announcement').",
+            "- If the prompt is NOT an email task (for example: asking for a food recipe like 'give me cookie recipe', general trivia, math, coding questions, jokes, poems, or random chat with no email recipient/purpose), "
+            "set `is_valid_email_prompt=false`, set `rejection_reason` to a brief message starting with 'Invalid prompt: This agent only generates emails.', and leave `subject` and `html_body` empty strings.",
+            "- ONLY if `is_valid_email_prompt=true`, write the email:",
+            "  1. Extract a recipient email if mentioned; otherwise return null for `to_email`.",
+            "  2. Write a crisp, specific `subject` line.",
+            "  3. Return `html_body` using clean semantic HTML paragraphs (`<p>...</p>`, `<strong>`, `<ul><li>`, `<br>`) "
             "suitable for a rich-text compose editor. Do not include <html> or <body> wrapper tags.",
         ]
 
@@ -241,7 +260,7 @@ class EmailAgent:
             )
         if doc_text:
             system_parts.append(
-                "5. DOCUMENT RECIPE ACTIVE (`recipe-draft-email-from-doc`): Read the attached document content carefully "
+                "5. DOCUMENT RECIPE ACTIVE (`recipe-draft-email-from-doc`): Read the attached document/image content carefully "
                 "and draft the email directly from its key points and facts without inventing unsupported details."
             )
         if rag_context:
@@ -254,7 +273,7 @@ class EmailAgent:
 
         resp = self.client.chat.completions.create(
             model=self.model,
-            temperature=0.3,
+            temperature=0.2,
             messages=[
                 {"role": "system", "content": "\n".join(system_parts)},
                 {"role": "user", "content": user_content},
@@ -269,6 +288,16 @@ class EmailAgent:
             },
         )
         out = json.loads(resp.choices[0].message.content or "{}")
+        if not out.get("is_valid_email_prompt", False):
+            reason = (out.get("rejection_reason") or "").strip()
+            if not reason.lower().startswith("invalid prompt"):
+                reason = (
+                    f"Invalid prompt: {reason}"
+                    if reason
+                    else "Invalid prompt: This agent only generates emails. Describe the email you want to write."
+                )
+            raise InvalidPromptError(reason)
+
         out["skill_used"] = ", ".join(skills_used) if skills_used else None
         return out
 
@@ -351,13 +380,23 @@ class EmailAgent:
         schema = {
             "type": "object",
             "properties": {
+                "is_valid_email_edit": {"type": "boolean"},
+                "rejection_reason": {"type": ["string", "null"]},
                 "to_email": {"type": ["string", "null"]},
                 "subject": {"type": "string"},
                 "brand_name": {"type": ["string", "null"]},
                 "html_body": {"type": "string"},
                 "changes_summary": {"type": "string"},
             },
-            "required": ["to_email", "subject", "brand_name", "html_body", "changes_summary"],
+            "required": [
+                "is_valid_email_edit",
+                "rejection_reason",
+                "to_email",
+                "subject",
+                "brand_name",
+                "html_body",
+                "changes_summary",
+            ],
             "additionalProperties": False,
         }
 
@@ -384,7 +423,10 @@ class EmailAgent:
 
         system_parts = [
             f"You are an expert email editor working in a '{tone}' tone.",
-            "Edit the provided email content strictly according to the user's instruction and any attached document.",
+            "STRICT GUARDRAIL (STEP 0): Verify the user's instruction is about editing, customizing, updating, translating, "
+            "shortening, or populating this email draft/template (or applying an attached document to the email).",
+            "If the instruction is completely off-topic (e.g. 'give me cookie recipe', general trivia, coding, jokes), "
+            "set `is_valid_email_edit=false` and explain in `rejection_reason` starting with 'Invalid prompt:'.",
             f"Formatting rule: {layout_rule}",
             "Set `brand_name` if a product/company name is specified so template masthead/footer `[Product Name]` can also be updated (else null).",
             "Keep `to_email` as the updated recipient email if found in instruction/doc, else existing `to_email` (or null if empty).",
@@ -419,6 +461,16 @@ class EmailAgent:
             },
         )
         out = json.loads(resp.choices[0].message.content or "{}")
+        if not out.get("is_valid_email_edit", False):
+            reason = (out.get("rejection_reason") or "").strip()
+            if not reason.lower().startswith("invalid prompt"):
+                reason = (
+                    f"Invalid prompt: {reason}"
+                    if reason
+                    else "Invalid prompt: Provide an email editing instruction."
+                )
+            raise InvalidPromptError(reason)
+
         if split and out.get("html_body"):
             prefix, suffix = split[0], split[2]
             brand = (out.get("brand_name") or "").strip()

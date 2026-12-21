@@ -5,14 +5,18 @@ from database.db import (
     get_draft,
     get_email_by_id,
     get_stats,
+    get_user_by_id,
     init_db,
     is_email_processed,
+    is_postgres_backend,
     list_drafts,
     list_emails,
     log_action,
     save_email,
     update_draft,
     update_draft_status,
+    update_user_tokens,
+    upsert_google_user,
 )
 from database.models import DraftRecord, EmailRecord, IST, now_ist_iso
 
@@ -26,8 +30,10 @@ __all__ = [
     "get_draft",
     "get_email_by_id",
     "get_stats",
+    "get_user_by_id",
     "init_db",
     "is_email_processed",
+    "is_postgres_backend",
     "list_drafts",
     "list_emails",
     "log_action",
@@ -35,4 +41,6 @@ __all__ = [
     "save_email",
     "update_draft",
     "update_draft_status",
+    "update_user_tokens",
+    "upsert_google_user",
 ]

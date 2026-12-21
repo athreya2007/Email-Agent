@@ -171,16 +171,45 @@ def main() -> None:
     elif args.command == "watch":
         cmd_watch(args.interval, args.limit)
     elif args.command == "serve":
+        import shutil
+        import socket
+        import subprocess
         import uvicorn
 
-        uvicorn.run(
-            "api:app",
-            host=args.host,
-            port=args.port,
-            reload=args.reload,
-            app_dir=str(AGENT_DIR),
-            reload_dirs=[str(AGENT_DIR), str(ROOT_DIR / "database")] if args.reload else None,
-        )
+        auth_proc = None
+        auth_dir = ROOT_DIR / "auth-server"
+        auth_port = int((load_env_config().get("better_auth_port") or "3001"))
+
+        def _port_open(port: int) -> bool:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                return s.connect_ex(("127.0.0.1", port)) == 0
+
+        if (auth_dir / "server.ts").exists() and not _port_open(auth_port):
+            node_bin = shutil.which("node")
+            if node_bin:
+                auth_proc = subprocess.Popen([node_bin, "server.ts"], cwd=str(auth_dir))
+                for _ in range(30):
+                    if _port_open(auth_port):
+                        break
+                    time.sleep(0.25)
+
+        try:
+            uvicorn.run(
+                "api:app",
+                host=args.host,
+                port=args.port,
+                reload=args.reload,
+                app_dir=str(AGENT_DIR),
+                reload_dirs=[str(AGENT_DIR), str(ROOT_DIR / "database")] if args.reload else None,
+            )
+        finally:
+            if auth_proc is not None and auth_proc.poll() is None:
+                auth_proc.terminate()
+                try:
+                    auth_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    auth_proc.kill()
     elif args.command == "chat" or args.command is None:
         if args.command is None:
             print("Tip: subcommands available -> poll | inbox | drafts | watch | chat\n")

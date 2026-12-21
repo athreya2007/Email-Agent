@@ -1,0 +1,18 @@
+services:
+  email-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: email-agent
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_PATH=/app/data/email_agent.db
+    volumes:
+      - email_agent_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  email_agent_data:

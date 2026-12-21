@@ -13,12 +13,14 @@ import smtplib
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.message import EmailMessage
 from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
 
+import requests
 from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
@@ -40,6 +42,7 @@ from database import (  # noqa: E402
     save_email,
     update_draft,
     update_draft_status,
+    update_user_tokens,
 )
 from rag import search_skills_rag  # noqa: E402
 
@@ -47,25 +50,25 @@ TEMPLATES_DIR = ROOT_DIR / "frontend" / "email_templates" / "templates-inlined"
 
 
 def load_env_config() -> dict[str, str]:
-    """Load .env from project root and normalize key variants."""
-    env_path = ROOT_DIR / ".env"
-    if env_path.exists():
-        normalized_lines: list[str] = []
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-            stripped = raw_line.strip()
-            if stripped and not stripped.startswith("#") and "=" in stripped:
-                k, v = stripped.split("=", 1)
-                norm_k = k.strip().upper().replace(" ", "_")
-                if norm_k == "GROQ_API":
-                    norm_k = "GROQ_API_KEY"
-                normalized_lines.append(f"{norm_k}={v.strip()}")
-            else:
-                normalized_lines.append(raw_line)
+    """Load .env and database/*.env credentials from project root."""
+    for env_path in (ROOT_DIR / ".env", ROOT_DIR / "database" / "email-agent-credentials.env"):
+        if env_path.exists():
+            normalized_lines: list[str] = []
+            for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+                stripped = raw_line.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k, v = stripped.split("=", 1)
+                    norm_k = k.strip().upper().replace(" ", "_")
+                    if norm_k == "GROQ_API":
+                        norm_k = "GROQ_API_KEY"
+                    normalized_lines.append(f"{norm_k}={v.strip()}")
+                else:
+                    normalized_lines.append(raw_line)
 
-        parsed = dotenv_values(stream=io.StringIO("\n".join(normalized_lines)))
-        for k, v in parsed.items():
-            if k and v is not None:
-                os.environ.setdefault(k, v.strip())
+            parsed = dotenv_values(stream=io.StringIO("\n".join(normalized_lines)))
+            for k, v in parsed.items():
+                if k and v is not None:
+                    os.environ.setdefault(k, v.strip())
 
     return {
         "groq_api_key": (os.getenv("GROQ_API_KEY") or "").strip(),
@@ -77,6 +80,15 @@ def load_env_config() -> dict[str, str]:
         "smtp_host": (os.getenv("SMTP_HOST") or "smtp.gmail.com").strip(),
         "smtp_port": (os.getenv("SMTP_PORT") or "465").strip(),
         "db_path": (os.getenv("DATABASE_PATH") or str(DEFAULT_DB_PATH)).strip(),
+        "database_url": (os.getenv("LAYERBASE_DATABASE_URL") or os.getenv("DATABASE_URL") or "").strip(),
+        "google_client_id": (os.getenv("GOOGLE_CLIENT_ID") or "").strip(),
+        "google_client_secret": (os.getenv("GOOGLE_CLIENT_SECRET") or "").strip(),
+        "google_redirect_uri": (os.getenv("GOOGLE_REDIRECT_URI") or "").strip(),
+        "session_secret": (os.getenv("SESSION_SECRET") or "").strip(),
+        "better_auth_secret": (os.getenv("BETTER_AUTH_SECRET") or os.getenv("SESSION_SECRET") or "").strip(),
+        "better_auth_url": (os.getenv("BETTER_AUTH_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip(),
+        "better_auth_internal_host": (os.getenv("BETTER_AUTH_INTERNAL_HOST") or "127.0.0.1").strip(),
+        "better_auth_port": (os.getenv("BETTER_AUTH_PORT") or "3001").strip(),
     }
 
 
@@ -218,30 +230,62 @@ def send_email_via_smtp(
     pwd = cfg["email_app_password"]
     if not addr or not pwd:
         raise RuntimeError(
-            "Cannot send email: set EMAIL_ADDRESS and EMAIL_APP_PASSWORD in .env."
+            "Cannot send email: Sign in with Gmail (with send permission) or configure EMAIL_ADDRESS and EMAIL_APP_PASSWORD in .env."
         )
 
-    def _clean_list(raw: str | None) -> list[str]:
-        if not raw:
-            return []
-        out: list[str] = []
-        for part in raw.split(","):
-            _, parsed = parseaddr(part.strip())
-            if parsed:
-                out.append(parsed)
-        return out
+    msg, to_list, all_recipients = _build_email_message(
+        from_addr=addr,
+        to_email=to_email,
+        subject=subject,
+        body=body,
+        in_reply_to=in_reply_to,
+        cc=cc,
+        bcc=bcc,
+        html_body=html_body,
+        attachments=attachments,
+    )
+    with smtplib.SMTP_SSL(cfg["smtp_host"], int(cfg["smtp_port"]), timeout=30) as smtp:
+        smtp.login(addr, pwd)
+        smtp.send_message(msg, to_addrs=all_recipients)
 
-    to_list = _clean_list(to_email)
+    return {"sent": True, "provider": "smtp", "to": ", ".join(to_list), "subject": subject}
+
+
+def _clean_recipient_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    for part in raw.split(","):
+        _, parsed = parseaddr(part.strip())
+        if parsed:
+            out.append(parsed)
+    return out
+
+
+def _build_email_message(
+    from_addr: str,
+    to_email: str,
+    subject: str,
+    body: str,
+    in_reply_to: str | None = None,
+    cc: str | None = None,
+    bcc: str | None = None,
+    html_body: str | None = None,
+    attachments: list[dict[str, str]] | None = None,
+) -> tuple[EmailMessage, list[str], list[str]]:
+    to_list = _clean_recipient_list(to_email)
     if not to_list:
         raise RuntimeError("Recipient 'To' email address is required.")
-    cc_list = _clean_list(cc)
-    bcc_list = _clean_list(bcc)
+    cc_list = _clean_recipient_list(cc)
+    bcc_list = _clean_recipient_list(bcc)
 
     msg = EmailMessage()
-    msg["From"] = addr
+    msg["From"] = from_addr
     msg["To"] = ", ".join(to_list)
     if cc_list:
         msg["Cc"] = ", ".join(cc_list)
+    if bcc_list:
+        msg["Bcc"] = ", ".join(bcc_list)
     msg["Subject"] = subject.strip()
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
@@ -270,39 +314,183 @@ def send_email_via_smtp(
                 maintype, subtype = "application", "octet-stream"
             msg.add_attachment(raw_bytes, maintype=maintype, subtype=subtype, filename=filename)
 
-    all_recipients = to_list + cc_list + bcc_list
-    with smtplib.SMTP_SSL(cfg["smtp_host"], int(cfg["smtp_port"]), timeout=30) as smtp:
-        smtp.login(addr, pwd)
-        smtp.send_message(msg, to_addrs=all_recipients)
-
-    return {"sent": True, "to": ", ".join(to_list), "subject": subject}
+    return msg, to_list, to_list + cc_list + bcc_list
 
 
-def send_approved_draft(draft_id: int) -> dict[str, Any]:
-    """Send a pending draft from SQLite via SMTP and mark it SENT."""
-    draft = get_draft(draft_id)
+def refresh_google_access_token(user_record: dict[str, Any]) -> str:
+    """Refresh an expired Gmail OAuth access token using the stored refresh_token."""
+    cfg = load_env_config()
+    refresh_token = (user_record.get("refresh_token") or "").strip()
+    if not refresh_token or not cfg["google_client_id"] or not cfg["google_client_secret"]:
+        raise RuntimeError("Gmail OAuth session expired. Please sign out and sign in with Gmail again.")
+
+    resp = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": cfg["google_client_id"],
+            "client_secret": cfg["google_client_secret"],
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        },
+        timeout=20,
+    )
+    if not resp.ok:
+        raise RuntimeError("Could not refresh Gmail authorization. Please sign in with Gmail again.")
+    payload = resp.json()
+    new_token = (payload.get("access_token") or "").strip()
+    if not new_token:
+        raise RuntimeError("Google token refresh did not return an access token.")
+    expires_in = int(payload.get("expires_in") or 3600)
+    expiry_iso = (datetime.now(timezone.utc) + timedelta(seconds=max(expires_in - 60, 0))).isoformat()
+    if user_record.get("id"):
+        update_user_tokens(int(user_record["id"]), new_token, expiry_iso)
+    return new_token
+
+
+def send_email_via_gmail_api(
+    user_record: dict[str, Any],
+    to_email: str,
+    subject: str,
+    body: str,
+    in_reply_to: str | None = None,
+    cc: str | None = None,
+    bcc: str | None = None,
+    html_body: str | None = None,
+    attachments: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Send an email through the authenticated user's Gmail API."""
+    from_addr = (user_record.get("email") or "").strip()
+    if not from_addr:
+        raise RuntimeError("Authenticated user email address is missing.")
+
+    msg, to_list, _ = _build_email_message(
+        from_addr=from_addr,
+        to_email=to_email,
+        subject=subject,
+        body=body,
+        in_reply_to=in_reply_to,
+        cc=cc,
+        bcc=bcc,
+        html_body=html_body,
+        attachments=attachments,
+    )
+    raw_b64url = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii").rstrip("=")
+
+    access_token = (user_record.get("access_token") or "").strip()
+    expiry_raw = (user_record.get("token_expiry") or "").strip()
+    if expiry_raw:
+        try:
+            exp_dt = datetime.fromisoformat(expiry_raw)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt <= datetime.now(timezone.utc) and user_record.get("refresh_token"):
+                access_token = refresh_google_access_token(user_record)
+        except ValueError:
+            pass
+    if not access_token:
+        access_token = refresh_google_access_token(user_record)
+
+    url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+    resp = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+        json={"raw": raw_b64url},
+        timeout=30,
+    )
+    if resp.status_code == 401 and user_record.get("refresh_token"):
+        access_token = refresh_google_access_token(user_record)
+        resp = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json={"raw": raw_b64url},
+            timeout=30,
+        )
+
+    if not resp.ok:
+        detail = ""
+        try:
+            detail = resp.json().get("error", {}).get("message", "")
+        except Exception:
+            detail = resp.text[:200]
+        raise RuntimeError(f"Gmail API send failed ({resp.status_code}): {detail or 'Check Gmail send permission.'}")
+
+    data = resp.json()
+    return {
+        "sent": True,
+        "provider": "gmail_api",
+        "id": data.get("id"),
+        "threadId": data.get("threadId"),
+        "to": ", ".join(to_list),
+        "subject": subject,
+    }
+
+
+def send_email_for_user(
+    user_record: dict[str, Any] | None,
+    to_email: str,
+    subject: str,
+    body: str,
+    in_reply_to: str | None = None,
+    cc: str | None = None,
+    bcc: str | None = None,
+    html_body: str | None = None,
+    attachments: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Send via authenticated Gmail OAuth token when available, falling back to SMTP."""
+    if user_record and (user_record.get("access_token") or user_record.get("refresh_token")):
+        return send_email_via_gmail_api(
+            user_record=user_record,
+            to_email=to_email,
+            subject=subject,
+            body=body,
+            in_reply_to=in_reply_to,
+            cc=cc,
+            bcc=bcc,
+            html_body=html_body,
+            attachments=attachments,
+        )
+    return send_email_via_smtp(
+        to_email=to_email,
+        subject=subject,
+        body=body,
+        in_reply_to=in_reply_to,
+        cc=cc,
+        bcc=bcc,
+        html_body=html_body,
+        attachments=attachments,
+    )
+
+
+def send_approved_draft(
+    draft_id: int,
+    user_id: int | None = None,
+    user_record: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Send a pending draft from SQLite via Gmail API / SMTP and mark it SENT."""
+    draft = get_draft(draft_id, user_id=user_id)
     if not draft:
         return {"error": f"Draft #{draft_id} not found"}
     if draft["status"] != "PENDING":
         return {"error": f"Draft #{draft_id} is already {draft['status']}"}
 
-    result = send_email_via_smtp(
+    result = send_email_for_user(
+        user_record=user_record,
         to_email=draft["to_email"],
         subject=draft["subject"],
         body=draft["body"],
         in_reply_to=draft.get("message_id"),
     )
-    updated = update_draft_status(draft_id, "SENT")
+    updated = update_draft_status(draft_id, "SENT", user_id=user_id)
     log_action("SEND_DRAFT", f"Sent draft #{draft_id} to {draft['to_email']}", draft.get("email_id"))
     return {"status": "SENT", "draft": updated, "smtp": result}
 
 
-def discard_draft(draft_id: int) -> dict[str, Any]:
+def discard_draft(draft_id: int, user_id: int | None = None) -> dict[str, Any]:
     """Mark a pending draft as DISCARDED."""
-    draft = get_draft(draft_id)
+    draft = get_draft(draft_id, user_id=user_id)
     if not draft:
         return {"error": f"Draft #{draft_id} not found"}
-    updated = update_draft_status(draft_id, "DISCARDED")
+    updated = update_draft_status(draft_id, "DISCARDED", user_id=user_id)
     log_action("DISCARD_DRAFT", f"Discarded draft #{draft_id}", draft.get("email_id"))
     return {"status": "DISCARDED", "draft": updated}
 

@@ -1,7 +1,21 @@
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    google_sub TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT,
+    picture TEXT,
+    access_token TEXT,
+    refresh_token TEXT,
+    token_expiry TEXT,
+    created_at TEXT NOT NULL,
+    last_login_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS emails (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT,
     message_id TEXT NOT NULL UNIQUE,
     thread_id TEXT,
     sender TEXT NOT NULL,
@@ -23,6 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_emails_needs_reply ON emails (needs_reply);
 
 CREATE TABLE IF NOT EXISTS drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT,
     email_id INTEGER REFERENCES emails(id) ON DELETE SET NULL,
     message_id TEXT,
     thread_id TEXT,

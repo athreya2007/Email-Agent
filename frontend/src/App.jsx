@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { authClient } from "./lib/auth-client.js";
 
 const PRESETS = {
   followup: {
@@ -32,6 +33,8 @@ const PRESETS = {
 
 const TONES = ["Direct", "Warm", "Executive"];
 
+let onUnauthorizedHandler = null;
+
 async function apiFetch(path, options = {}) {
   const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
   const headers = isFormData
@@ -39,16 +42,49 @@ async function apiFetch(path, options = {}) {
     : { "Content-Type": "application/json", ...(options.headers || {}) };
   const res = await fetch(path, {
     ...options,
+    credentials: "include",
     headers,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    if (typeof onUnauthorizedHandler === "function") {
+      onUnauthorizedHandler();
+    }
+  }
   if (!res.ok) {
     throw new Error(data.detail || data.error || `Request failed (${res.status})`);
   }
   return data;
 }
 
+function GmailLogo({ className = "w-5 h-5" }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#EA4335"
+        d="M12 11.4 3.6 5.2A2.4 2.4 0 0 1 5.2 4.8h13.6c.6 0 1.1.2 1.6.4L12 11.4z"
+      />
+      <path
+        fill="#4285F4"
+        d="M3.6 5.2 2 6.4V17a2.2 2.2 0 0 0 2.2 2.2H6v-8.8l6 4.4 6-4.4v8.8h1.8A2.2 2.2 0 0 0 22 17V6.4l-1.6-1.2L12 11.4 3.6 5.2z"
+      />
+      <path fill="#34A853" d="M18 10.4v8.8h1.8A2.2 2.2 0 0 0 22 17V6.4l-4 4z" />
+      <path fill="#FBBC05" d="M2 6.4V17a2.2 2.2 0 0 0 2.2 2.2H6v-8.8l-4-4z" />
+    </svg>
+  );
+}
+
 export default function App() {
+  const [authState, setAuthState] = useState({
+    loading: true,
+    authenticated: false,
+    googleConfigured: false,
+    redirectUri: "",
+    signingIn: false,
+    user: null,
+    error: null,
+  });
+
   const [activeNav, setActiveNav] = useState("compose");
   const [health, setHealth] = useState(null);
 
@@ -199,8 +235,113 @@ export default function App() {
     applyBodyContent(selectedTemplate.html || "");
   }
 
+  async function loadSession() {
+    const params = new URLSearchParams(window.location.search);
+    const urlError = params.get("error") || params.get("auth_error");
+    if (urlError) {
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+
+    let healthInfo = null;
+    try {
+      healthInfo = await apiFetch("/api/health");
+      setHealth(healthInfo);
+    } catch {
+      // Backend might still be starting
+    }
+
+    try {
+      const sessionRes = await authClient.getSession();
+      const user = sessionRes?.data?.user || null;
+      const sessionError = sessionRes?.error?.message || null;
+      if (user) {
+        setAuthState({
+          loading: false,
+          authenticated: true,
+          googleConfigured: Boolean(healthInfo?.google_oauth_configured),
+          redirectUri: healthInfo?.google_redirect_uri || "",
+          signingIn: false,
+          user,
+          error: urlError,
+        });
+        await refreshData();
+      } else {
+        setAuthState({
+          loading: false,
+          authenticated: false,
+          googleConfigured: Boolean(healthInfo?.google_oauth_configured),
+          redirectUri: healthInfo?.google_redirect_uri || "",
+          signingIn: false,
+          user: null,
+          error: urlError || sessionError,
+        });
+      }
+    } catch (err) {
+      setAuthState({
+        loading: false,
+        authenticated: false,
+        googleConfigured: Boolean(healthInfo?.google_oauth_configured),
+        redirectUri: healthInfo?.google_redirect_uri || "",
+        signingIn: false,
+        user: null,
+        error: urlError || err.message,
+      });
+    }
+  }
+
+  async function handleSignInWithGmail() {
+    setAuthState((prev) => ({ ...prev, signingIn: true, error: null }));
+    try {
+      const res = await authClient.signIn.social({
+        provider: "google",
+        callbackURL: `${window.location.origin}/`,
+      });
+      if (res?.error) {
+        throw new Error(res.error.message || "Google sign-in failed.");
+      }
+    } catch (err) {
+      setAuthState((prev) => ({
+        ...prev,
+        signingIn: false,
+        error: err.message || "Failed to start Gmail sign-in.",
+      }));
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await authClient.signOut();
+    } catch {
+      // Clear local session view regardless
+    }
+    handleResetSession();
+    setPendingDrafts([]);
+    setSentDrafts([]);
+    setTemplatesList([]);
+    setSelectedTemplate(null);
+    setAuthState((prev) => ({
+      ...prev,
+      loading: false,
+      authenticated: false,
+      signingIn: false,
+      user: null,
+      error: null,
+    }));
+  }
+
   useEffect(() => {
-    refreshData();
+    onUnauthorizedHandler = () => {
+      setAuthState((prev) => ({
+        ...prev,
+        loading: false,
+        authenticated: false,
+        user: null,
+      }));
+    };
+    loadSession();
+    return () => {
+      onUnauthorizedHandler = null;
+    };
   }, []);
 
   function applyPreset(key) {
@@ -294,7 +435,11 @@ export default function App() {
       );
       await refreshData();
     } catch (err) {
-      setDraftStatus("Generation failed");
+      setDraftStatus(
+        err.message?.toLowerCase().includes("invalid prompt")
+          ? "Invalid prompt"
+          : "Generation failed"
+      );
       setBanner({ type: "error", text: err.message });
     } finally {
       setIsGenerating(false);
@@ -340,7 +485,11 @@ export default function App() {
       setBanner({ type: "success", text: res.changes_summary || "Draft updated by agent." });
       await refreshData();
     } catch (err) {
-      setDraftStatus("Edit failed");
+      setDraftStatus(
+        err.message?.toLowerCase().includes("invalid prompt")
+          ? "Invalid prompt"
+          : "Edit failed"
+      );
       setBanner({ type: "error", text: err.message });
     } finally {
       setIsEditingAi(false);
@@ -557,6 +706,74 @@ export default function App() {
     }
   }
 
+  if (authState.loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-surface px-page-margin">
+        <div className="inline-flex items-center gap-2 rounded-full border border-outline-variant bg-surface-container-lowest px-gutter-lg py-2.5 shadow-sm font-label text-label-lg text-on-surface-variant">
+          <span className="w-2.5 h-2.5 rounded-full bg-accent animate-pulse" aria-hidden="true" />
+          <span>Checking Gmail session...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authState.authenticated || !authState.user) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center bg-surface px-page-margin py-gutter-xl">
+        <article className="w-full max-w-md bg-surface-container-lowest border border-outline-variant rounded-xl p-gutter-xl shadow-sm flex flex-col gap-gutter-lg">
+          <div className="flex flex-col gap-gutter-xs text-center">
+            <div className="mx-auto inline-flex items-center gap-1.5 rounded-full bg-surface-container border border-outline-variant px-3 py-1 font-label text-label-md text-on-surface-variant mb-1">
+              <span className="w-2 h-2 rounded-full bg-status-dot" aria-hidden="true" />
+              <span>Gmail Authentication Only</span>
+            </div>
+            <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface">
+              Email <span className="text-accent">Agent</span>
+            </h1>
+            <p className="font-body text-body-md text-on-surface-variant text-pretty">
+              Sign in with your Gmail account to draft, refine, and send emails directly from your workspace.
+            </p>
+          </div>
+
+          {authState.error && (
+            <div
+              role="alert"
+              className="rounded-lg border border-error/40 bg-error/10 px-gutter-md py-3 font-body text-body-md text-error text-center"
+            >
+              {authState.error}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={handleSignInWithGmail}
+            disabled={authState.signingIn}
+            className="w-full inline-flex items-center justify-center gap-3 rounded-full bg-primary text-on-primary px-gutter-lg py-3 font-label text-label-lg hover:opacity-90 disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-opacity duration-state-change ease-state-change cursor-pointer shadow-sm"
+          >
+            <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-surface-container-lowest">
+              <GmailLogo className="w-4 h-4" />
+            </span>
+            <span>{authState.signingIn ? "Connecting to Gmail..." : "Sign in with Gmail"}</span>
+          </button>
+
+          {!authState.googleConfigured && (
+            <div className="rounded-lg bg-surface-container-low border border-outline-variant px-gutter-md py-3 font-body text-label-md text-on-surface-variant flex flex-col gap-1">
+              <span className="font-semibold text-on-surface">Google OAuth setup required</span>
+              <span>
+                Add <code className="font-mono text-on-surface">GOOGLE_CLIENT_ID</code> and{" "}
+                <code className="font-mono text-on-surface">GOOGLE_CLIENT_SECRET</code> in your{" "}
+                <code className="font-mono text-on-surface">.env</code> file, and authorize redirect URI{" "}
+                <code className="font-mono text-on-surface break-all">
+                  {authState.redirectUri || `${window.location.origin}/api/auth/callback/google`}
+                </code>
+                .
+              </span>
+            </div>
+          )}
+        </article>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col">
       {/* Floating Pill Navigation (baladev.me style) */}
@@ -595,6 +812,30 @@ export default function App() {
               aria-hidden="true"
             />
             <span>{health?.groq_configured ? "Agent Ready" : "Check API Key"}</span>
+          </span>
+
+          <span className="inline-flex items-center gap-2 rounded-full bg-surface-container-low border border-outline-variant pl-1.5 pr-2.5 py-0.5 font-label text-label-md text-on-surface">
+            {(authState.user.image || authState.user.picture) ? (
+              <img
+                src={authState.user.image || authState.user.picture}
+                alt={authState.user.name || authState.user.email}
+                className="w-5 h-5 rounded-full object-cover"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <span className="w-5 h-5 rounded-full bg-accent text-on-accent inline-flex items-center justify-center text-label-sm font-semibold uppercase">
+                {(authState.user.email || "G")[0]}
+              </span>
+            )}
+            <span className="max-w-[160px] truncate">{authState.user.email}</span>
+            <button
+              type="button"
+              onClick={handleLogout}
+              title="Sign out"
+              className="ml-1 text-on-surface-variant hover:text-error font-semibold cursor-pointer"
+            >
+              Sign out
+            </button>
           </span>
         </nav>
       </header>

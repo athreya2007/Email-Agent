@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import requests
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -15,12 +17,20 @@ for p in (str(ROOT_DIR), str(AGENT_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from agent import EmailAgent  # noqa: E402
+from agent import EmailAgent, InvalidPromptError  # noqa: E402
+from auth import (  # noqa: E402
+    get_better_auth_internal_url,
+    get_gmail_sender_record,
+    get_google_redirect_uri,
+    is_google_oauth_configured,
+    require_current_user,
+)
 from database import (  # noqa: E402
     create_draft,
     get_draft,
     get_stats,
     init_db,
+    is_postgres_backend,
     list_drafts,
     list_emails,
     log_action,
@@ -35,7 +45,7 @@ from tools import (  # noqa: E402
     list_email_templates,
     load_env_config,
     send_approved_draft,
-    send_email_via_smtp,
+    send_email_for_user,
 )
 
 DEMO_EMAILS: list[dict[str, Any]] = [
@@ -80,6 +90,7 @@ SKILLS_INDEX_INFO = ensure_skills_indexed()
 
 app = FastAPI(title="Auto Email Agent API", version="1.0.0")
 
+_extra_cors = [o.strip() for o in (os.getenv("CORS_ORIGINS") or "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -87,6 +98,7 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://localhost:4173",
         "http://127.0.0.1:4173",
+        *_extra_cors,
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -164,26 +176,92 @@ class SendComposedRequest(BaseModel):
 
 
 @app.get("/api/health")
-def health() -> dict[str, Any]:
+def health(request: Request) -> dict[str, Any]:
     cfg = load_env_config()
     return {
         "status": "ok",
         "model": cfg["groq_model"],
         "groq_configured": bool(cfg["groq_api_key"]),
+        "google_oauth_configured": is_google_oauth_configured(),
+        "google_redirect_uri": get_google_redirect_uri(request),
+        "database_backend": "layerbase_postgres" if is_postgres_backend() else "sqlite",
         "email_configured": bool(cfg["email_address"] and cfg["email_app_password"]),
         "rag_skills": SKILLS_INDEX_INFO,
     }
 
 
+@app.api_route(
+    "/api/auth/{path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+)
+async def proxy_better_auth(path: str, request: Request) -> Response:
+    """Forward /api/auth/* requests to the Better Auth Node handler preserving cookies & redirects."""
+    target_url = f"{get_better_auth_internal_url()}/api/auth/{path}"
+    if request.url.query:
+        target_url = f"{target_url}?{request.url.query}"
+
+    excluded_req = {"host", "connection", "content-length"}
+    fwd_headers = {
+        k: v for k, v in request.headers.items() if k.lower() not in excluded_req
+    }
+    if "host" in request.headers and "x-forwarded-host" not in {
+        k.lower() for k in fwd_headers
+    }:
+        fwd_headers["x-forwarded-host"] = request.headers["host"]
+    if "x-forwarded-proto" not in {k.lower() for k in fwd_headers}:
+        fwd_headers["x-forwarded-proto"] = request.url.scheme or "http"
+
+    body = await request.body()
+    try:
+        upstream = requests.request(
+            method=request.method,
+            url=target_url,
+            headers=fwd_headers,
+            data=body if body else None,
+            allow_redirects=False,
+            timeout=25,
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Better Auth service unavailable: {exc}",
+        ) from exc
+
+    excluded_resp = {"content-encoding", "transfer-encoding", "connection", "set-cookie"}
+    resp = Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+    )
+    for k, v in upstream.headers.items():
+        if k.lower() not in excluded_resp:
+            resp.headers[k] = v
+
+    raw_headers = getattr(upstream.raw, "headers", None)
+    if raw_headers is not None and hasattr(raw_headers, "getlist"):
+        for cookie_val in raw_headers.getlist("set-cookie"):
+            resp.headers.append("set-cookie", cookie_val)
+    elif "set-cookie" in upstream.headers:
+        resp.headers.append("set-cookie", upstream.headers["set-cookie"])
+
+    return resp
+
+
 @app.get("/api/skills")
-def get_skills(q: str | None = None, skill_name: str | None = None) -> dict[str, Any]:
+def get_skills(
+    q: str | None = None,
+    skill_name: str | None = None,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     info = ensure_skills_indexed()
     hits = search_skills_rag(q, skill_name=skill_name, top_k=4) if q else []
     return {"index": info, "matches": hits}
 
 
 @app.post("/api/upload-doc")
-async def upload_doc(file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload_doc(
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     raw = await file.read()
     if len(raw) > 15 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="File exceeds 15 MB limit")
@@ -206,8 +284,8 @@ async def upload_doc(file: UploadFile = File(...)) -> dict[str, Any]:
 
 
 @app.get("/api/stats")
-def stats() -> dict[str, int]:
-    return get_stats()
+def stats(user: dict[str, Any] = Depends(require_current_user)) -> dict[str, int]:
+    return get_stats(user_id=user["id"])
 
 
 @app.get("/api/emails")
@@ -215,33 +293,51 @@ def get_emails(
     category: str | None = None,
     needs_reply: bool | None = None,
     limit: int = 50,
+    user: dict[str, Any] = Depends(require_current_user),
 ) -> dict[str, Any]:
-    rows = list_emails(category=category or None, needs_reply=needs_reply, limit=limit)
+    rows = list_emails(
+        category=category or None,
+        needs_reply=needs_reply,
+        limit=limit,
+        user_id=user["id"],
+    )
     return {"emails": rows}
 
 
 @app.get("/api/drafts")
-def get_drafts(status: str = "PENDING", limit: int = 50) -> dict[str, Any]:
-    rows = list_drafts(status=status or None, limit=limit)
+def get_drafts(
+    status: str = "PENDING",
+    limit: int = 50,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
+    rows = list_drafts(status=status or None, limit=limit, user_id=user["id"])
     return {"drafts": rows}
 
 
 @app.post("/api/drafts")
-def create_manual_draft(req: DraftCreateRequest) -> dict[str, Any]:
+def create_manual_draft(
+    req: DraftCreateRequest,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     if not req.subject.strip() and not req.body.strip() and not req.to_email.strip():
         raise HTTPException(status_code=400, detail="Draft cannot be completely empty.")
     saved = create_draft(
         to_email=req.to_email.strip() or "recipient@example.com",
         subject=req.subject.strip() or "(No Subject)",
         body=req.body,
+        user_id=user["id"],
     )
-    log_action("SAVE_DRAFT", f"Saved Draft #{saved.get('id')}")
+    log_action("SAVE_DRAFT", f"Saved Draft #{saved.get('id')} for {user['email']}")
     return {"draft": saved}
 
 
 @app.patch("/api/drafts/{draft_id}")
-def edit_draft(draft_id: int, req: DraftPatchRequest) -> dict[str, Any]:
-    existing = get_draft(draft_id)
+def edit_draft(
+    draft_id: int,
+    req: DraftPatchRequest,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
+    existing = get_draft(draft_id, user_id=user["id"])
     if not existing:
         raise HTTPException(status_code=404, detail=f"Draft #{draft_id} not found")
     if existing["status"] != "PENDING":
@@ -251,14 +347,20 @@ def edit_draft(draft_id: int, req: DraftPatchRequest) -> dict[str, Any]:
         to_email=req.to_email,
         subject=req.subject,
         body=req.body,
+        user_id=user["id"],
     )
     return {"draft": updated}
 
 
 @app.post("/api/drafts/{draft_id}/send")
-def send_draft(draft_id: int) -> dict[str, Any]:
+def send_draft(
+    draft_id: int,
+    request: Request,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
+    sender_record = get_gmail_sender_record(request)
     try:
-        res = send_approved_draft(draft_id)
+        res = send_approved_draft(draft_id, user_id=user["id"], user_record=sender_record)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if "error" in res:
@@ -267,15 +369,21 @@ def send_draft(draft_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/drafts/{draft_id}/discard")
-def remove_draft(draft_id: int) -> dict[str, Any]:
-    res = discard_draft(draft_id)
+def remove_draft(
+    draft_id: int,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
+    res = discard_draft(draft_id, user_id=user["id"])
     if "error" in res:
         raise HTTPException(status_code=404, detail=res["error"])
     return res
 
 
 @app.post("/api/poll")
-def poll_inbox(req: PollRequest) -> dict[str, Any]:
+def poll_inbox(
+    req: PollRequest,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     try:
         bot = EmailAgent()
         override = DEMO_EMAILS if req.demo else None
@@ -289,7 +397,10 @@ def poll_inbox(req: PollRequest) -> dict[str, Any]:
 
 
 @app.post("/api/generate")
-def generate_email_endpoint(req: GenerateRequest) -> dict[str, Any]:
+def generate_email_endpoint(
+    req: GenerateRequest,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     effective_prompt = req.prompt.strip()
     if not effective_prompt and req.doc_text:
         effective_prompt = "Draft an email summarizing and communicating the key points from the attached document."
@@ -313,6 +424,7 @@ def generate_email_endpoint(req: GenerateRequest) -> dict[str, Any]:
             to_email=to_email or "recipient@example.com",
             subject=subject,
             body=html_body,
+            user_id=user["id"],
         )
         log_action("GENERATE_EMAIL", f"Draft #{saved.get('id')} ({req.mode}, skill={skill_used})")
         return {
@@ -322,12 +434,17 @@ def generate_email_endpoint(req: GenerateRequest) -> dict[str, Any]:
             "html_body": html_body,
             "skill_used": skill_used,
         }
+    except InvalidPromptError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/humanize")
-def humanize_email_endpoint(req: HumanizeRequest) -> dict[str, Any]:
+def humanize_email_endpoint(
+    req: HumanizeRequest,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     try:
         bot = EmailAgent()
         rewritten = bot.humanize_email(req.subject, req.html_body)
@@ -335,19 +452,26 @@ def humanize_email_endpoint(req: HumanizeRequest) -> dict[str, Any]:
         html_body = rewritten.get("html_body") or req.html_body
         skill_used = rewritten.get("skill_used") or "humanizer-zh"
         if req.draft_id:
-            update_draft(req.draft_id, subject=subject, body=html_body)
+            update_draft(req.draft_id, subject=subject, body=html_body, user_id=user["id"])
         return {"subject": subject, "html_body": html_body, "skill_used": skill_used}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.get("/api/templates")
-def get_templates_list(style: str | None = None) -> dict[str, Any]:
+def get_templates_list(
+    style: str | None = None,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     return {"templates": list_email_templates(style=style)}
 
 
 @app.get("/api/templates/{style}/{slug}")
-def get_single_template(style: str, slug: str) -> dict[str, Any]:
+def get_single_template(
+    style: str,
+    slug: str,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     try:
         return get_email_template(f"{style}/{slug}")
     except FileNotFoundError as exc:
@@ -357,7 +481,10 @@ def get_single_template(style: str, slug: str) -> dict[str, Any]:
 
 
 @app.post("/api/edit-draft")
-def edit_draft_with_agent(req: EditDraftRequest) -> dict[str, Any]:
+def edit_draft_with_agent(
+    req: EditDraftRequest,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     instruction = req.instruction.strip()
     if not instruction and req.doc_text:
         instruction = "Update and customize this email draft/template using the attached document's details."
@@ -382,13 +509,20 @@ def edit_draft_with_agent(req: EditDraftRequest) -> dict[str, Any]:
         skill_used = edited.get("skill_used")
 
         draft_id = req.draft_id
-        if draft_id and get_draft(draft_id):
-            update_draft(draft_id, to_email=new_to or None, subject=new_subject, body=new_html)
+        if draft_id and get_draft(draft_id, user_id=user["id"]):
+            update_draft(
+                draft_id,
+                to_email=new_to or None,
+                subject=new_subject,
+                body=new_html,
+                user_id=user["id"],
+            )
         else:
             saved = create_draft(
                 to_email=new_to or "recipient@example.com",
                 subject=new_subject or "(No Subject)",
                 body=new_html,
+                user_id=user["id"],
             )
             draft_id = saved.get("id")
 
@@ -401,14 +535,22 @@ def edit_draft_with_agent(req: EditDraftRequest) -> dict[str, Any]:
             "changes_summary": changes_summary,
             "skill_used": skill_used,
         }
+    except InvalidPromptError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/send")
-def send_composed_endpoint(req: SendComposedRequest) -> dict[str, Any]:
+def send_composed_endpoint(
+    req: SendComposedRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
+    sender_record = get_gmail_sender_record(request)
     try:
-        smtp_res = send_email_via_smtp(
+        smtp_res = send_email_for_user(
+            user_record=sender_record,
             to_email=req.to_email,
             subject=req.subject or "(No Subject)",
             body=req.plain_body,
@@ -421,28 +563,37 @@ def send_composed_endpoint(req: SendComposedRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     saved_body = req.html_body or req.plain_body
-    if req.draft_id and get_draft(req.draft_id):
-        update_draft(req.draft_id, subject=req.subject, body=saved_body)
-        draft = update_draft_status(req.draft_id, "SENT")
+    if req.draft_id and get_draft(req.draft_id, user_id=user["id"]):
+        update_draft(
+            req.draft_id,
+            subject=req.subject,
+            body=saved_body,
+            user_id=user["id"],
+        )
+        draft = update_draft_status(req.draft_id, "SENT", user_id=user["id"])
     else:
         created = create_draft(
             to_email=req.to_email,
             subject=req.subject or "(No Subject)",
             body=saved_body,
+            user_id=user["id"],
         )
-        draft = update_draft_status(created["id"], "SENT")
+        draft = update_draft_status(created["id"], "SENT", user_id=user["id"])
 
-    log_action("SEND_EMAIL", f"Sent to {req.to_email}")
+    log_action("SEND_EMAIL", f"Sent to {req.to_email} via {smtp_res.get('provider', 'smtp')}")
     return {"status": "SENT", "smtp": smtp_res, "draft": draft}
 
 
 @app.post("/api/chat")
-def chat_with_agent(req: ChatRequest) -> dict[str, Any]:
+def chat_with_agent(
+    req: ChatRequest,
+    user: dict[str, Any] = Depends(require_current_user),
+) -> dict[str, Any]:
     try:
         bot = EmailAgent()
         hist = [{"role": m.role, "content": m.content} for m in req.history]
         reply = bot.run(req.message, history=hist)
-        return {"reply": reply, "stats": get_stats()}
+        return {"reply": reply, "stats": get_stats(user_id=user["id"])}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
