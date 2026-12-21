@@ -394,7 +394,7 @@ def send_draft(
     if sender_record and not sender_record.get("has_gmail_send"):
         raise HTTPException(
             status_code=403,
-            detail="Gmail send permission was not granted. Click 'Grant Gmail Send Permission' above and check 'Send email on your behalf' on Google's consent screen.",
+            detail="Gmail send permission was not granted. Click 'Give Access' and check 'Send email on your behalf' on Google's consent screen.",
         )
     try:
         res = send_approved_draft(draft_id, user_id=user["id"], user_record=sender_record)
@@ -588,7 +588,7 @@ def send_composed_endpoint(
     if sender_record and not sender_record.get("has_gmail_send"):
         raise HTTPException(
             status_code=403,
-            detail="Gmail send permission was not granted. Click 'Grant Gmail Send Permission' above and check 'Send email on your behalf' on Google's consent screen.",
+            detail="Gmail send permission was not granted. Click 'Give Access' and check 'Send email on your behalf' on Google's consent screen.",
         )
     try:
         smtp_res = send_email_for_user(

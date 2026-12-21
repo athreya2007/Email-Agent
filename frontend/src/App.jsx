@@ -217,7 +217,11 @@ export default function App() {
       setSelectedTemplate(detail);
       setTemplatePreviewTab("visual");
     } catch (err) {
-      setBanner({ type: "error", text: err.message });
+      const msg = err.message || "Failed to send email.";
+      const needsGrant =
+        /gmail send permission|insufficient authentication scopes|Sign in with Gmail/i.test(msg);
+      if (needsGrant) setHasGmailSend(false);
+      setBanner({ type: "error", text: msg, needsGmailGrant: needsGrant });
     } finally {
       setLoadingTemplate(false);
     }
@@ -385,7 +389,11 @@ export default function App() {
           : `Attached ${res.filename} (${res.char_count.toLocaleString()} chars) — ready to draft with recipe-draft-email-from-doc`,
       });
     } catch (err) {
-      setBanner({ type: "error", text: err.message });
+      const msg = err.message || "Failed to send email.";
+      const needsGrant =
+        /gmail send permission|insufficient authentication scopes|Sign in with Gmail/i.test(msg);
+      if (needsGrant) setHasGmailSend(false);
+      setBanner({ type: "error", text: msg, needsGmailGrant: needsGrant });
     } finally {
       setIsUploadingDoc(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -565,7 +573,11 @@ export default function App() {
       setBanner({ type: "success", text: `Saved Draft #${savedDraft?.id}` });
       await refreshData();
     } catch (err) {
-      setBanner({ type: "error", text: err.message });
+      const msg = err.message || "Failed to send email.";
+      const needsGrant =
+        /gmail send permission|insufficient authentication scopes|Sign in with Gmail/i.test(msg);
+      if (needsGrant) setHasGmailSend(false);
+      setBanner({ type: "error", text: msg, needsGmailGrant: needsGrant });
     } finally {
       setIsSavingDraft(false);
     }
@@ -635,7 +647,11 @@ export default function App() {
       setEmailAttachments([]);
       await refreshData();
     } catch (err) {
-      setBanner({ type: "error", text: err.message });
+      const msg = err.message || "Failed to send email.";
+      const needsGrant =
+        /gmail send permission|insufficient authentication scopes|Sign in with Gmail/i.test(msg);
+      if (needsGrant) setHasGmailSend(false);
+      setBanner({ type: "error", text: msg, needsGmailGrant: needsGrant });
     } finally {
       setIsSending(false);
     }
@@ -757,6 +773,12 @@ export default function App() {
             </span>
             <span>{authState.signingIn ? "Connecting to Gmail..." : "Sign in with Gmail"}</span>
           </button>
+
+          <p className="font-body text-label-md text-on-surface-variant text-center">
+            On Google&apos;s permission screen, check{" "}
+            <strong className="text-on-surface">&ldquo;Send email on your behalf&rdquo;</strong> so
+            you can send drafted emails.
+          </p>
 
           {!authState.googleConfigured && (
             <div className="rounded-lg bg-surface-container-low border border-outline-variant px-gutter-md py-3 font-body text-label-md text-on-surface-variant flex flex-col gap-1">
@@ -902,7 +924,7 @@ export default function App() {
         {banner && (
           <div
             role="status"
-            className={`rounded-md px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md ${
+            className={`rounded-md px-gutter-lg py-gutter-md flex flex-wrap items-center justify-between gap-gutter-md ${
               banner.type === "error"
                 ? "bg-error text-on-error"
                 : "bg-success text-on-success"
@@ -914,13 +936,24 @@ export default function App() {
               </span>
               <span className="font-label text-label-lg">{banner.text}</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setBanner(null)}
-              className="font-label text-label-md underline cursor-pointer"
-            >
-              Dismiss
-            </button>
+            <div className="flex items-center gap-gutter-md shrink-0">
+              {banner.needsGmailGrant && (
+                <button
+                  type="button"
+                  onClick={handleSignInWithGmail}
+                  className="rounded-full bg-surface-container-lowest text-on-surface px-gutter-md py-1.5 font-label text-label-md font-semibold hover:opacity-90 cursor-pointer"
+                >
+                  Give Access
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setBanner(null)}
+                className="font-label text-label-md underline cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
 

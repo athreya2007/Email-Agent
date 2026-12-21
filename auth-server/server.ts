@@ -55,7 +55,12 @@ const server = http.createServer(async (req, res) => {
         headers,
       });
 
-      const scopes = Array.isArray(tokenRes?.scopes) ? tokenRes.scopes : [];
+      const scopes =
+        Array.isArray(tokenRes?.scopes) && tokenRes.scopes.length > 0
+          ? tokenRes.scopes
+          : Array.isArray(googleAccount.scopes)
+            ? googleAccount.scopes
+            : [];
       const hasGmailSend = scopes.includes("https://www.googleapis.com/auth/gmail.send");
 
       res.writeHead(200, { "Content-Type": "application/json" });
