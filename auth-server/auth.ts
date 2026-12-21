@@ -60,12 +60,7 @@ export const auth = betterAuth({
       clientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
       accessType: "offline",
       prompt: "select_account consent",
-      scope: [
-        "openid",
-        "email",
-        "profile",
-        "https://www.googleapis.com/auth/gmail.send",
-      ],
+      scope: ["https://www.googleapis.com/auth/gmail.send"],
     },
   },
   trustedOrigins,

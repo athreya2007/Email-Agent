@@ -55,13 +55,33 @@ const server = http.createServer(async (req, res) => {
         headers,
       });
 
-      const scopes =
+      let scopes: string[] =
         Array.isArray(tokenRes?.scopes) && tokenRes.scopes.length > 0
-          ? tokenRes.scopes
+          ? [...tokenRes.scopes]
           : Array.isArray(googleAccount.scopes)
-            ? googleAccount.scopes
+            ? [...googleAccount.scopes]
             : [];
-      const hasGmailSend = scopes.includes("https://www.googleapis.com/auth/gmail.send");
+      let hasGmailSend = scopes.includes("https://www.googleapis.com/auth/gmail.send");
+
+      // Better Auth's signIn.social intentionally omits updating account.scope on existing users,
+      // so verify live token scopes with Google when DB scopes don't include gmail.send yet.
+      if (!hasGmailSend && tokenRes?.accessToken) {
+        try {
+          const infoResp = await fetch(
+            `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(tokenRes.accessToken)}`,
+          );
+          if (infoResp.ok) {
+            const info = (await infoResp.json()) as { scope?: string };
+            const liveScopes = (info.scope || "").split(/\s+/).filter(Boolean);
+            if (liveScopes.includes("https://www.googleapis.com/auth/gmail.send")) {
+              scopes = Array.from(new Set([...scopes, ...liveScopes]));
+              hasGmailSend = true;
+            }
+          }
+        } catch {
+          // Non-fatal; fall back to stored scopes
+        }
+      }
 
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(

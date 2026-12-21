@@ -315,6 +315,21 @@ export default function App() {
     }
   }
 
+  async function handleGrantGmailAccess() {
+    try {
+      const linkRes = await authClient.linkSocial({
+        provider: "google",
+        scopes: ["https://www.googleapis.com/auth/gmail.send"],
+        callbackURL: `${window.location.origin}/`,
+      });
+      if (linkRes?.error) {
+        await handleSignInWithGmail();
+      }
+    } catch {
+      await handleSignInWithGmail();
+    }
+  }
+
   async function handleLogout() {
     try {
       await authClient.signOut();
@@ -912,7 +927,7 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={handleSignInWithGmail}
+              onClick={handleGrantGmailAccess}
               className="rounded-full bg-primary text-on-primary px-gutter-md py-1.5 font-label text-label-md hover:opacity-90 cursor-pointer"
             >
               Grant Gmail Send Permission
@@ -940,7 +955,7 @@ export default function App() {
               {banner.needsGmailGrant && (
                 <button
                   type="button"
-                  onClick={handleSignInWithGmail}
+                  onClick={handleGrantGmailAccess}
                   className="rounded-full bg-surface-container-lowest text-on-surface px-gutter-md py-1.5 font-label text-label-md font-semibold hover:opacity-90 cursor-pointer"
                 >
                   Give Access
