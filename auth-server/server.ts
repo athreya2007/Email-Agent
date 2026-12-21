@@ -38,10 +38,19 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const accounts = await auth.api.listUserAccounts({ headers });
+      const googleAccount = Array.isArray(accounts)
+        ? accounts.find((acc) => acc.providerId === "google")
+        : null;
+      if (!googleAccount?.id) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "No linked Gmail account found." }));
+        return;
+      }
+
       const tokenRes = await auth.api.getAccessToken({
         body: {
-          providerId: "google",
-          userId: session.user.id,
+          accountId: googleAccount.id,
         },
         headers,
       });
